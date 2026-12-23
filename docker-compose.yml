@@ -8,6 +8,7 @@ services:
       - SECRET_KEY=${SECRET_KEY}
       - BASE_URL=${BASE_URL:-https://badgecraft.example.com}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      - REGISTRATION_LIMIT=${REGISTRATION_LIMIT:-60}
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
       - GOOGLE_REDIRECT_URI=${BASE_URL:-https://badgecraft.example.com}/api/auth/google/callback

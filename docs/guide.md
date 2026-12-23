@@ -9,22 +9,28 @@ Copy `.env.example` to `.env` and fill it in:
 | `SECRET_KEY` | Required. Generate one with `python3 -c "import secrets; print(secrets.token_hex(32))"` |
 | `BASE_URL` | Required. The public address of your install, used in invite and registration links |
 | `ALLOWED_ORIGINS` | Optional extra origins allowed to call the API |
+| `REGISTRATION_LIMIT` | Optional. Public sign-ups allowed from one network address every 5 minutes (60). Raise it if many kiosks share a venue's connection |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Optional Google sign-in. In Google's console, set the redirect URI to `<BASE_URL>/api/auth/google/callback` |
 | `SMTP_*`, `FROM_EMAIL` | Optional, for emailed invites. Invite links work without it |
 
 Data is kept in SQLite in the `db_data` volume. Upgrading keeps your data: new database columns are added automatically on startup.
 
+Behind a reverse proxy or tunnel, make sure it passes `X-Forwarded-For`, so sign-up and sign-in limits apply to each visitor rather than to everyone at once.
+
 ## The check-in desk
 
 - Search by name, company or email, or scan a ticket barcode. **Enter** checks the guest in and prints their badge.
 - If a search finds nobody, the typed name pre-fills the **walk-in** form.
+- Accents don't matter when searching: "jose" finds José.
+- Scanning a ticket that was already used shows who checked it in and when, and asks before printing again.
 - Cancelled or refunded Eventbrite tickets are flagged at the desk.
 
 ## Events and registration
 
 - Create an event, import a CSV, add people by hand, or turn on **online registration**. Each event gets a shareable link and QR code.
-- **Kiosk:** open the registration link with `?kiosk=1` on a tablet at reception. Sign-ups are checked in automatically, and the desk gets a "Print badge" prompt.
-- **Eventbrite:** add your organisation's private token in settings to import events and sync attendees. Check-ins and walk-ins survive a re-sync.
+- Importing a CSV again updates people with the same email and name, and adds the rest. Several people can share an email.
+- **Kiosk:** open the registration link with `?kiosk=1` on a tablet at reception. Sign-ups are checked in automatically, and the desk gets a "Print badge" prompt. A form left half filled clears itself after 90 seconds.
+- **Eventbrite:** add your organisation's private token in settings to import events and sync attendees. Check-ins, walk-ins and details you corrected survive a re-sync.
 
 ## Badge designs
 
@@ -39,7 +45,7 @@ Badges render at 300 DPI in the browser.
 - **A4 badge sheets or inserts**: choose *Sheet layout*. Badges are placed using the event's page layout.
 - For one-click printing at a dedicated desk, start Chrome with `--kiosk-printing` to skip the print dialog.
 - Each computer remembers its own print settings, so different desks can use different printers.
-- Bulk PDF or ZIP export is there for printing in advance.
+- Bulk PDF or ZIP export is there for printing in advance. It looks the same as printing at the desk, and gives each attendee type its own badge.
 
 ## Roles
 

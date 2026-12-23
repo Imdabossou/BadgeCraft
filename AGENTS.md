@@ -6,6 +6,7 @@ Event badge designer and reception check-in system. FastAPI + SQLite backend (`b
 
 - Run: `cp .env.example .env` (set `SECRET_KEY`, `BASE_URL`), then `docker compose up -d --build`
 - Lint: `cd backend && pipx run ruff check --select E9,F .`
+- Test: `cd backend && pip install pytest && python -m pytest tests`
 - Smoke test: the backend must start and serve `/openapi.json`; `nginx -t` must pass on `nginx/default.conf`
 - More in [BUILDING.md](BUILDING.md)
 
@@ -23,5 +24,8 @@ Event badge designer and reception check-in system. FastAPI + SQLite backend (`b
 - There's no migration tool. `models.py` adds missing columns on startup, so new columns need defaults and old databases must keep working. Test upgrades against an old database.
 - The repo's compose file binds port 80. For a test copy, use a separate compose project on another port.
 - Eventbrite sync can be tested against a mock by setting `EVENTBRITE_API_URL`.
-- Check-ins and walk-ins must survive an Eventbrite re-sync.
+- Check-ins, walk-ins and details corrected at the desk (`Attendee.edited_json`) must survive an Eventbrite re-sync.
+- One email can cover several attendees. Never treat it as unique in an import.
+- Preview, sheet printing and PDF export share `sheetSlots` and `renderBadgeCanvas` in `designer.js`. Change them there, not in one output.
+- Anyone can fill in the public form, and members can save designs: escape both wherever they reach HTML, and use `_csv_safe` for CSV.
 - Smoke tests that need the full stack are easiest inside the backend container, using httpx or websockets against `http://nginx`.
