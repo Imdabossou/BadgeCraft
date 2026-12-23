@@ -47,6 +47,12 @@ async function bcFetch(path, options = {}) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
+    // Another tab changed the password, which replaced the token this one was using
+    const newer = res.status === 401 && BC.token && storeGet('bc_token');
+    if (newer && newer !== BC.token && tokenUser(newer) === tokenUser(BC.token)) {
+      BC.token = newer;
+      return bcFetch(path, options);
+    }
     if (res.status === 401 && BC.token && !path.startsWith('/auth/')) {
       authLogout();
       throw new Error('Your session has expired — please sign in again');
@@ -55,6 +61,10 @@ async function bcFetch(path, options = {}) {
     throw Object.assign(new Error(detail || `Request failed (${res.status})`), { status: res.status });
   }
   return res.json();
+}
+
+function tokenUser(token) {
+  try { return JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).sub; } catch { return null; }
 }
 
 // File downloads need the token in the URL (plain link, no headers)
@@ -81,19 +91,24 @@ async function bcInit() {
   const params = new URLSearchParams(window.location.search);
   // Google sign-in returns here with a token. Only take one this tab asked for, so nobody
   // can hand you a link that quietly signs you in to their account.
-  const urlToken = new URLSearchParams(window.location.hash.slice(1)).get('token');
+  const hash = new URLSearchParams(window.location.hash.slice(1));
+  const urlToken = hash.get('token');
+  if (hash.get('reset')) resetToken = hash.get('reset');
   const inviteCode = params.get('invite');
   if (urlToken && tabFlag('bc_google')) storeSet('bc_token', urlToken);
   tabFlag('bc_google', null);
   if (inviteCode) storeSet('bc_pending_invite', inviteCode);
-  if (urlToken || inviteCode || params.get('error')) window.history.replaceState({}, '', '/');
-  if (params.get('error')) showToast(params.get('error') === 'google_password_account'
-    ? 'That email already has a password. Sign in with the password instead' : 'Google sign-in failed — please try again', 'error');
+  if (urlToken || hash.get('reset') || inviteCode || params.get('error')) window.history.replaceState({}, '', '/');
+  if (params.get('error')) showToast({
+    google_password_account: 'That email already has a password. Sign in with the password instead',
+    invite_only: 'You need an invitation to create an account on this server',
+  }[params.get('error')] || 'Google sign-in failed — please try again', 'error');
 
   BC.token = storeGet('bc_token');
   const pendingInvite = storeGet('bc_pending_invite');
   if (pendingInvite) await showInviteBanner(pendingInvite);
 
+  if (resetToken) { BC.token = null; showAuthOverlay(); return authSwitchTab('reset'); }
   if (!BC.token) return showAuthOverlay();
   try {
     await loadMe();
@@ -107,6 +122,10 @@ async function bcInit() {
     showAuthOverlay();
   }
 }
+
+let resetToken = null; // from a password reset link
+// A reset link opened in a tab that already shows the app only changes the part after #
+window.addEventListener('hashchange', () => { if (location.hash.startsWith('#reset=')) location.reload(); });
 
 // The server is restarting or the network dropped: stay signed in and try again
 let retryTimer = null;
@@ -123,19 +142,35 @@ async function loadMe() {
   BC.orgs = me.organisations || [];
 }
 
+const FORGOT_NOTE = 'Enter your email and we’ll send you a link to choose a new password.';
+let forgotNote = FORGOT_NOTE;
 function showAuthOverlay() {
   $('auth-overlay').classList.remove('hidden');
-  setTimeout(() => $('login-email').focus(), 50);
-  // Only offer Google where the server has it set up
-  bcFetch('/auth/config').then(c => document.querySelectorAll('.google-only').forEach(el => { el.hidden = !c.google; })).catch(() => { });
+  // The page may still have been loading, so leave anyone who has already started alone
+  if (document.activeElement === document.body && $('tab-login').classList.contains('active')) $('login-email').focus();
+  // Only offer what the server has set up
+  bcFetch('/auth/config').then(c => {
+    document.querySelectorAll('.google-only').forEach(el => { el.hidden = !c.google; });
+    const canJoin = c.signup || !!storeGet('bc_pending_invite');
+    $('tab-register').style.display = canJoin ? '' : 'none';
+    if (!canJoin && $('tab-register').classList.contains('active')) authSwitchTab('login');
+    $('forgot-fields').style.display = $('forgot-btn').style.display = c.email ? '' : 'none';
+    forgotNote = c.email ? FORGOT_NOTE : 'This server can’t send email. Ask the person who runs it for a password reset link.';
+    if (!c.email) $('forgot-note').textContent = forgotNote;
+  }).catch(() => { });
 }
 function hideAuthOverlay() { $('auth-overlay').classList.add('hidden'); }
 
 function authSwitchTab(tab) {
   $('tab-login').classList.toggle('active', tab === 'login');
   $('tab-register').classList.toggle('active', tab === 'register');
-  $('form-login').classList.toggle('hidden', tab !== 'login');
-  $('form-register').classList.toggle('hidden', tab !== 'register');
+  $('auth-tabs').style.display = ['login', 'register'].includes(tab) ? '' : 'none';
+  for (const name of ['login', 'register', 'forgot', 'reset']) $('form-' + name).classList.toggle('hidden', tab !== name);
+  if (tab === 'forgot') {
+    $('forgot-note').textContent = forgotNote;
+    if (!$('forgot-email').value) $('forgot-email').value = $('login-email').value;
+  }
+  $({ login: 'login-email', register: 'reg-name', forgot: 'forgot-email', reset: 'reset-password' }[tab]).focus();
 }
 
 async function showInviteBanner(code) {
@@ -155,20 +190,16 @@ async function authSubmit(kind) {
   const btn = $(isLogin ? 'login-btn' : 'reg-btn');
   const body = isLogin
     ? { email: $('login-email').value.trim(), password: $('login-password').value }
-    : { name: $('reg-name').value.trim(), email: $('reg-email').value.trim(), password: $('reg-password').value };
+    : { name: $('reg-name').value.trim(), email: $('reg-email').value.trim(), password: $('reg-password').value, invite: storeGet('bc_pending_invite') };
   errEl.style.display = 'none';
-  if (Object.values(body).some(v => !v)) { errEl.textContent = 'Please fill in all fields'; errEl.style.display = 'block'; return; }
+  if (Object.entries(body).some(([k, v]) => !v && k !== 'invite')) { errEl.textContent = 'Please fill in all fields'; errEl.style.display = 'block'; return; }
   const label = btn.textContent;
   clearTimeout(retryTimer);
   btn.disabled = true;
   btn.textContent = isLogin ? 'Signing in…' : 'Creating account…';
   try {
     const res = await bcFetch(isLogin ? '/auth/login' : '/auth/register', { method: 'POST', body });
-    BC.token = res.token;
-    storeSet('bc_token', BC.token);
-    await loadMe();
-    BC.activeOrgId = BC.orgs[0]?.id || null;
-    onAuthSuccess();
+    await signedIn(res);
   } catch (e) {
     errEl.textContent = e.message;
     errEl.style.display = 'block';
@@ -177,12 +208,74 @@ async function authSubmit(kind) {
     btn.textContent = label;
   }
 }
+async function signedIn(res) {
+  BC.token = res.token;
+  storeSet('bc_token', BC.token);
+  await loadMe();
+  BC.activeOrgId = BC.orgs[0]?.id || null;
+  onAuthSuccess();
+}
 function authLogin() { return authSubmit('login'); }
 function authRegister() { return authSubmit('register'); }
 
+// Runs a password form: shows its error, and stops the button being pressed twice
+async function submitPassword(prefix, action) {
+  const errEl = $(prefix + '-error'), btn = $(prefix + '-btn');
+  errEl.style.display = 'none';
+  btn.disabled = true;
+  try { await action(); } catch (e) {
+    errEl.textContent = e.message;
+    errEl.style.display = 'block';
+  } finally { btn.disabled = false; }
+}
+
+function authForgot() {
+  return submitPassword('forgot', async () => {
+    const email = $('forgot-email').value.trim();
+    if (!email) throw new Error('Please enter your email');
+    await bcFetch('/auth/forgot', { method: 'POST', body: { email } });
+    $('forgot-note').textContent = `If ${email} has an account, a link is on its way. It works for an hour. Check your spam folder if you can’t see it.`;
+  });
+}
+
+function authReset() {
+  return submitPassword('reset', async () => {
+    const res = await bcFetch('/auth/reset', { method: 'POST', body: { token: resetToken, password: $('reset-password').value } });
+    resetToken = null;
+    $('reset-password').value = '';
+    await signedIn(res);
+    showToast('Your password has been changed', 'success');
+  });
+}
+
+function openPasswordModal() {
+  toggleUserMenu(false);
+  $('password-form').reset();
+  $('pw-error').style.display = 'none';
+  $('password-overlay').classList.add('open');
+  $('pw-current').focus();
+}
+function closePasswordModal() { $('password-overlay').classList.remove('open'); }
+
+function changePassword() {
+  return submitPassword('pw', async () => {
+    disconnectWS(); // the server is about to drop connections made with the old password
+    try {
+      const res = await bcFetch('/auth/password', { method: 'POST', body: { current: $('pw-current').value, password: $('pw-new').value } });
+      BC.token = res.token;
+      storeSet('bc_token', BC.token);
+      closePasswordModal();
+      showToast('Your password has been changed', 'success');
+    } finally {
+      connectWS();
+      if (BC.ws) BC.ws._reconnect = true; // catch up on anything missed meanwhile
+    }
+  });
+}
+
 async function authGoogle() {
   try {
-    const res = await bcFetch('/auth/google');
+    const res = await bcFetch('/auth/google?invite=' + encodeURIComponent(storeGet('bc_pending_invite') || ''));
     tabFlag('bc_google', '1');
     window.location.href = res.url;
   } catch (e) { showToast(e.message, 'error'); }
@@ -195,10 +288,12 @@ function authLogout() {
   storeSet('bc_token', null);
   storeSet('bc_active_org', null);
   toggleUserMenu(false);
+  closePasswordModal();
   BC.events = []; BC.loadedDesignId = null; BC.designDirty = false;
   document.querySelector('#tab-reception').classList.remove('has-event');
   $('reception-event-workspace').style.display = 'none';
   $('reception-empty').style.display = '';
+  authSwitchTab('login');
   showAuthOverlay();
 }
 
@@ -239,6 +334,7 @@ function updateUserMenu() {
   }
   $('dd-user-name').textContent = BC.user.name;
   $('dd-user-email').textContent = BC.user.email;
+  $('dd-password').style.display = BC.user.has_password ? '' : 'none'; // Google accounts have none
   $('dd-org-list').innerHTML = BC.orgs.map(o => `
     <div class="org-item ${o.id === BC.activeOrgId ? 'active' : ''}" onclick="bcActivateOrg(${o.id})">
       <span>${esc(o.name)}</span>
@@ -676,7 +772,7 @@ async function onAccessLost() {
   } catch (e) {
     if (e.status === 401) { authLogout(); showToast('Your session has expired — please sign in again', 'error'); return; }
   }
-  if (BC.orgs.some(o => o.id === BC.activeOrgId)) { setTimeout(() => { if (!BC.ws) connectWS(); }, 10000); return; }
+  if (BC.orgs.some(o => o.id === BC.activeOrgId)) { setTimeout(() => { if (!BC.ws) { connectWS(); if (BC.ws) BC.ws._reconnect = true; } }, 10000); return; }
   showToast('You no longer have access to that organisation', 'error');
   BC.designDirty = false;
   if (BC.orgs.length) bcActivateOrg(BC.orgs[0].id);
@@ -2029,7 +2125,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     // This one opens on top of the others, so it closes first
     if ($('generic-modal-overlay').style.display === 'flex') return closeGenericModal();
-    for (const id of ['attendee-overlay', 'csv-overlay', 'eb-modal-overlay', 'create-event-overlay', 'org-settings-modal']) {
+    for (const id of ['attendee-overlay', 'csv-overlay', 'eb-modal-overlay', 'create-event-overlay', 'password-overlay', 'org-settings-modal']) {
       const el = $(id);
       if (el?.classList.contains('open')) {
         if (id === 'attendee-overlay') closeAttendeeModal(); else if (id === 'csv-overlay') closeCSVPreview(); else el.classList.remove('open');

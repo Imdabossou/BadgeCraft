@@ -15,7 +15,8 @@ from sqlmodel import Session, select
 from models import User, OrgMember, get_session
 
 SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
-if not SECRET_KEY or SECRET_KEY.startswith("CHANGE_ME"):
+TEMPORARY_KEY = not SECRET_KEY or SECRET_KEY.startswith("CHANGE_ME")
+if TEMPORARY_KEY:
     # Compose passes an empty value when .env doesn't set one. A throwaway key keeps
     # the app usable and safe, at the cost of signing everyone out on each restart.
     print("WARNING: SECRET_KEY is not set in .env. Using a temporary key: "
@@ -50,20 +51,33 @@ def verify_password(plain: str, hashed: str) -> bool:
 
 # ── JWT ───────────────────────────────────────────────────────────────────────
 
-def create_access_token(user_id: int, org_id: Optional[int] = None) -> str:
-    payload = {
-        "sub": str(user_id),
-        "org": org_id,
-        "exp": datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
-    }
-    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+RESET_TOKEN_MINUTES = 60
 
 
-def decode_token(token: str) -> dict:
+def _encode(payload: dict, minutes: int) -> str:
+    return jwt.encode({**payload, "exp": datetime.utcnow() + timedelta(minutes=minutes)}, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def create_access_token(user: User) -> str:
+    return _encode({"sub": str(user.id), "v": user.token_version}, ACCESS_TOKEN_EXPIRE_MINUTES)
+
+
+def create_reset_token(user: User) -> str:
+    """For a password reset link. Using it raises token_version, so it only works once."""
+    return _encode({"sub": str(user.id), "v": user.token_version, "use": "reset"}, RESET_TOKEN_MINUTES)
+
+
+def user_from_token(session: Session, token: str, use: Optional[str] = None) -> Optional[User]:
+    """The account a token belongs to, or None if it's invalid, expired, from before the
+    last password change, or meant for something else."""
     try:
-        return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-    except jwt.PyJWTError:
-        raise HTTPException(status_code=401, detail="Invalid or expired token")
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user = session.get(User, int(payload["sub"]))
+    except (jwt.PyJWTError, KeyError, ValueError):
+        return None
+    if not user or payload.get("use") != use or payload.get("v", 0) != user.token_version:
+        return None
+    return user
 
 
 # ── Current user dependency ───────────────────────────────────────────────────
@@ -76,26 +90,10 @@ def get_current_user(
     token_str = credentials.credentials if credentials else token
     if not token_str:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    payload = decode_token(token_str)
-    user = session.get(User, int(payload["sub"]))
+    user = user_from_token(session, token_str)
     if not user:
-        raise HTTPException(status_code=401, detail="User not found")
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
     return user
-
-
-def get_current_user_optional(
-    token: Optional[str] = Query(None),
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
-    session: Session = Depends(get_session),
-) -> Optional[User]:
-    token_str = credentials.credentials if credentials else token
-    if not token_str:
-        return None
-    try:
-        payload = decode_token(token_str)
-        return session.get(User, int(payload["sub"]))
-    except Exception:
-        return None
 
 
 # ── Org membership check ──────────────────────────────────────────────────────

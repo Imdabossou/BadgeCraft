@@ -18,6 +18,7 @@ class User(SQLModel, table=True):
     google_id: Optional[str] = Field(default=None, unique=True, index=True)
     avatar_url: Optional[str] = None
     is_verified: bool = False
+    token_version: int = 0                          # raised by a password change, which ends every older session
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
 

@@ -10,12 +10,23 @@ Copy `.env.example` to `.env` and fill it in:
 | `BASE_URL` | Required. The public address of your install, used in invite and registration links |
 | `ALLOWED_ORIGINS` | Optional extra origins allowed to call the API |
 | `REGISTRATION_LIMIT` | Optional. Public sign-ups allowed from one network address every 5 minutes (60). Raise it if many kiosks share a venue's connection |
+| `ALLOW_SIGNUP` | Optional. Set to `false` so only people with an invite can create an account. The first account on a new server can always be created |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Optional Google sign-in. In Google's console, set the redirect URI to `<BASE_URL>/api/auth/google/callback` |
-| `SMTP_*`, `FROM_EMAIL` | Optional, for emailed invites. Invite links work without it |
+| `SMTP_*`, `FROM_EMAIL` | Optional, for emailed invites and password resets. Invite links work without it |
 
 Data is kept in SQLite in the `db_data` volume. Upgrading keeps your data: new database columns are added automatically on startup.
 
 Behind a reverse proxy or tunnel, make sure it passes `X-Forwarded-For`, so sign-up and sign-in limits apply to each visitor rather than to everyone at once.
+
+## Passwords
+
+- Change yours from the menu under your initial, top right. Every other device is signed out.
+- Forgot it? Use **Forgot your password?** on the sign-in page to get a link by email.
+- If the server can't send email, whoever runs it can make a link instead. It works once, for an hour:
+
+```sh
+docker compose exec backend python reset_password.py someone@example.com
+```
 
 ## The check-in desk
 

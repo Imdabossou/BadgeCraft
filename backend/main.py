@@ -6,13 +6,12 @@ import os
 import re
 import secrets
 import time
-import traceback
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect, Query
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel
@@ -21,21 +20,23 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from auth import (
-    GOOGLE_CLIENT_ID, create_access_token, decode_token, get_current_user,
+    GOOGLE_CLIENT_ID, create_access_token, create_reset_token, get_current_user,
     google_auth_url, google_exchange_code,
-    hash_password, verify_password, require_org_role,
+    hash_password, verify_password, require_org_role, user_from_token,
 )
-from email_utils import send_invite_email
+import email_utils
+from email_utils import send_invite_email, send_reset_email
 from eventbrite import CORE_FIELDS, EventbriteClient, event_summary, flatten_attendee, is_cancelled
 from models import (
     Attendee, BadgeDesign, Event, Invite, OrgMember,
     Organisation, User, create_db, get_session, engine,
 )
 from ws_manager import manager
-from pdf_utils import generate_bulk_pdf
 
 BASE_URL = os.getenv("BASE_URL", "https://badgecraft.example.com").rstrip("/")
 EXTRA_ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
+ALLOW_SIGNUP = os.getenv("ALLOW_SIGNUP", "").strip().lower() not in ("false", "0", "no", "off")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -43,7 +44,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="BadgeCraft API", version="1.1.0", docs_url="/api/docs", lifespan=lifespan)
+app = FastAPI(title="BadgeCraft API", version="1.2.0", docs_url="/api/docs", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -59,6 +60,7 @@ app.add_middleware(
 # ════════════════════════════════════════════════════════════════════════════
 
 LOGIN_LIMIT, LOGIN_WINDOW = 10, 300
+RESET_LIMIT, RESET_WINDOW = 3, 600  # reset emails to one account
 REGISTRATION_LIMIT, REGISTRATION_WINDOW = int(os.getenv("REGISTRATION_LIMIT") or 60), 300
 _hits: dict[str, deque] = {}
 
@@ -90,6 +92,7 @@ class RegisterRequest(BaseModel):
     email: str
     name: str
     password: str
+    invite: Optional[str] = None
 
 
 class LoginRequest(BaseModel):
@@ -108,13 +111,38 @@ def _find_user(session: Session, email: str) -> Optional[User]:
     return next((u for u in users if u.email == email), users[0] if users else None)
 
 
+def _check_password(password: str):
+    if len(password) < 8:
+        raise HTTPException(400, "Password must be at least 8 characters")
+
+
+def _signup_open(session: Session) -> bool:
+    """Whether anyone may create an account. The first account always can, or a new
+    server with sign-up turned off could never be used."""
+    return ALLOW_SIGNUP or session.exec(select(User.id).limit(1)).first() is None
+
+
+def _add_user(session: Session, user: User, invite: Optional[str]):
+    """Save a new account. With sign-up turned off it takes an invite, which is used up in
+    the same step so one invite can't create several accounts."""
+    is_open = _signup_open(session)
+    session.add(user)
+    session.flush()
+    if not is_open:
+        _claim_invite(session, invite or "", user)
+    session.commit()
+    session.refresh(user)
+
+
 @app.get("/api/auth/config")
-def auth_config():
-    return {"google": bool(GOOGLE_CLIENT_ID)}
+def auth_config(session: Session = Depends(get_session)):
+    return {"google": bool(GOOGLE_CLIENT_ID), "signup": _signup_open(session), "email": bool(email_utils.SMTP_HOST)}
 
 
 @app.post("/api/auth/register")
 def register(req: RegisterRequest, session: Session = Depends(get_session)):
+    if not _signup_open(session):
+        _valid_invite(session, req.invite or "")
     email, name = req.email.strip().lower(), req.name.strip()
     if not EMAIL_RE.fullmatch(email):
         raise HTTPException(400, "Please enter a valid email address")
@@ -122,22 +150,18 @@ def register(req: RegisterRequest, session: Session = Depends(get_session)):
         raise HTTPException(400, "Please enter your name")
     if _find_user(session, email):
         raise HTTPException(400, "Email already registered")
-    if len(req.password) < 8:
-        raise HTTPException(400, "Password must be at least 8 characters")
+    _check_password(req.password)
     user = User(
         email=email,
         name=name[:200],
         hashed_password=hash_password(req.password),
         is_verified=True,  # skip email verification for now
     )
-    session.add(user)
     try:
-        session.commit()
+        _add_user(session, user, req.invite)
     except IntegrityError:  # the same person signed up twice at once (double click)
         raise HTTPException(400, "Email already registered")
-    session.refresh(user)
-    token = create_access_token(user.id)
-    return {"token": token, "user": _user_dict(user)}
+    return _signed_in(user)
 
 
 @app.post("/api/auth/login")
@@ -151,21 +175,95 @@ def login(req: LoginRequest, request: Request, session: Session = Depends(get_se
         _add_hit(key)
         raise HTTPException(401, "Invalid email or password")
     _hits.pop(key, None)
-    token = create_access_token(user.id)
-    return {"token": token, "user": _user_dict(user)}
+    return _signed_in(user)
+
+
+def _signed_in(user: User) -> dict:
+    return {"token": create_access_token(user), "user": _user_dict(user)}
+
+
+def _set_password(session: Session, user: User, password: str, background: BackgroundTasks) -> dict:
+    """Save a new password and sign out everywhere else."""
+    _check_password(password)
+    # Conditional on the version, so a reset link used twice at once only works once
+    changed = session.exec(
+        update(User).where(User.id == user.id, User.token_version == user.token_version)
+        .values(hashed_password=hash_password(password), token_version=user.token_version + 1)
+    )
+    if not changed.rowcount:
+        raise HTTPException(409, "The password was just changed somewhere else")
+    session.commit()
+    session.refresh(user)
+    background.add_task(manager.close_user, user.id)
+    return _signed_in(user)
+
+
+class ChangePasswordRequest(BaseModel):
+    current: str
+    password: str
+
+
+@app.post("/api/auth/password")
+def change_password(
+    req: ChangePasswordRequest,
+    background: BackgroundTasks,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    if not current_user.hashed_password:
+        raise HTTPException(400, "This account signs in with Google and has no password")
+    key = f"password:{current_user.id}"
+    if _recent_hits(key, LOGIN_WINDOW) >= LOGIN_LIMIT:
+        raise HTTPException(429, "Too many failed attempts. Please wait a few minutes and try again")
+    if not verify_password(req.current, current_user.hashed_password):
+        _add_hit(key)
+        raise HTTPException(400, "Your current password isn't right")
+    return _set_password(session, current_user, req.password, background)
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str
+
+
+@app.post("/api/auth/forgot")
+def forgot_password(req: ForgotPasswordRequest, background: BackgroundTasks, session: Session = Depends(get_session)):
+    if not email_utils.SMTP_HOST:
+        raise HTTPException(400, "This server can't send email. Ask the person who runs it for a reset link")
+    user = _find_user(session, req.email)
+    # The answer is the same whether or not the account exists, and doesn't wait for the
+    # email, so this can't be used to find out who has one
+    if user and _recent_hits(f"reset:{user.id}", RESET_WINDOW) < RESET_LIMIT:
+        _add_hit(f"reset:{user.id}")
+        background.add_task(send_reset_email, user.email, create_reset_token(user))
+    return {"ok": True}
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str
+    password: str
+
+
+@app.post("/api/auth/reset")
+def reset_password(req: ResetPasswordRequest, background: BackgroundTasks, session: Session = Depends(get_session)):
+    user = user_from_token(session, req.token, use="reset")
+    if not user:
+        raise HTTPException(400, "This link has expired or was already used. Please ask for a new one")
+    return _set_password(session, user, req.password, background)
 
 
 OAUTH_COOKIE = "bc_oauth_state"
+OAUTH_INVITE_COOKIE = "bc_oauth_invite"
 
 
 @app.get("/api/auth/google")
-def google_login(response: Response):
+def google_login(response: Response, invite: str = ""):
     if not GOOGLE_CLIENT_ID:
         raise HTTPException(400, "Google sign-in isn't set up on this server")
     state = secrets.token_urlsafe(16)
     # Checked on the way back, so a sign-in can only finish in the browser that started it
-    response.set_cookie(OAUTH_COOKIE, state, max_age=600, httponly=True, samesite="lax",
-                        secure=BASE_URL.startswith("https://"), path="/api/auth/google")
+    for name, value in ((OAUTH_COOKIE, state), (OAUTH_INVITE_COOKIE, re.sub(r"[^\w-]", "", invite)[:64])):
+        response.set_cookie(name, value, max_age=600, httponly=True, samesite="lax",
+                            secure=BASE_URL.startswith("https://"), path="/api/auth/google")
     return {"url": google_auth_url(state)}
 
 
@@ -205,14 +303,16 @@ async def google_callback(request: Request, code: str = "", state: str = "", ses
             email=email, name=name, google_id=google_id,
             avatar_url=avatar, is_verified=True,
         )
-        session.add(user)
-        session.commit()
-        session.refresh(user)
+        try:
+            _add_user(session, user, request.cookies.get(OAUTH_INVITE_COOKIE))
+        except HTTPException:
+            return RedirectResponse("/?error=invite_only")
 
-    token = create_access_token(user.id)
+    token = create_access_token(user)
     # In the fragment, which browsers never send to a server, so it stays out of access logs
     response = RedirectResponse(f"/#token={token}")
     response.delete_cookie(OAUTH_COOKIE, path="/api/auth/google")
+    response.delete_cookie(OAUTH_INVITE_COOKIE, path="/api/auth/google")
     return response
 
 
@@ -321,6 +421,7 @@ def update_org(
 def remove_member(
     org_id: int,
     user_id: int,
+    background: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
     membership: OrgMember = Depends(require_org_role("admin")),
@@ -334,6 +435,7 @@ def remove_member(
         raise HTTPException(403, "Cannot remove a member with equal or higher role")
     session.delete(target)
     session.commit()
+    background.add_task(manager.close_user, user_id, org_id)
     return {"ok": True}
 
 
@@ -406,13 +508,34 @@ async def create_invite(
     }
 
 
-@app.get("/api/invites/{code}")
-def get_invite(code: str, session: Session = Depends(get_session)):
+def _valid_invite(session: Session, code: str) -> Invite:
+    if not code:
+        raise HTTPException(403, "You need an invitation to create an account on this server")
     invite = session.exec(select(Invite).where(Invite.code == code)).first()
     if not invite or invite.used:
         raise HTTPException(404, "Invite not found or already used")
     if invite.expires_at and datetime.utcnow() > invite.expires_at:
         raise HTTPException(410, "Invite has expired")
+    return invite
+
+
+def _claim_invite(session: Session, code: str, user: User) -> Invite:
+    """Use up an invite and add the person to its organisation. The caller commits."""
+    invite = _valid_invite(session, code)
+    # Claimed in one statement, so two people opening the link together can't both use it
+    claimed = session.exec(
+        update(Invite).where(Invite.id == invite.id, Invite.used == False)  # noqa: E712
+        .values(used=True, used_by=user.id)
+    )
+    if not claimed.rowcount:
+        raise HTTPException(404, "Invite not found or already used")
+    session.add(OrgMember(org_id=invite.org_id, user_id=user.id, role=invite.role))
+    return invite
+
+
+@app.get("/api/invites/{code}")
+def get_invite(code: str, session: Session = Depends(get_session)):
+    invite = _valid_invite(session, code)
     org = session.get(Organisation, invite.org_id)
     return {"org_name": org.name, "role": invite.role, "code": code}
 
@@ -424,30 +547,19 @@ def accept_invite(
     session: Session = Depends(get_session),
 ):
     invite = session.exec(select(Invite).where(Invite.code == code)).first()
-    if not invite or invite.used:
-        raise HTTPException(404, "Invite not found or already used")
-    if invite.expires_at and datetime.utcnow() > invite.expires_at:
-        raise HTTPException(410, "Invite expired")
-
-    # Check not already a member
-    existing = session.exec(
+    membership = invite and session.exec(
         select(OrgMember).where(
             OrgMember.org_id == invite.org_id,
             OrgMember.user_id == current_user.id,
         )
     ).first()
-    if existing:
-        raise HTTPException(409, "Already a member of this organisation")
-
-    # Claimed in one statement, so two people opening the link together can't both use it
-    claimed = session.exec(
-        update(Invite).where(Invite.id == invite.id, Invite.used == False)  # noqa: E712
-        .values(used=True, used_by=current_user.id)
-    )
-    if not claimed.rowcount:
-        raise HTTPException(404, "Invite not found or already used")
-    session.add(OrgMember(org_id=invite.org_id, user_id=current_user.id, role=invite.role))
-    session.commit()
+    # Accepting again is fine: creating an account may already have used the invite
+    if not (membership and invite.used_by == current_user.id):
+        invite = _valid_invite(session, code)
+        if membership:
+            raise HTTPException(409, "Already a member of this organisation")
+        _claim_invite(session, code, current_user)
+        session.commit()
 
     org = session.get(Organisation, invite.org_id)
     return {"org_id": invite.org_id, "org_name": org.name, "role": invite.role}
@@ -1406,10 +1518,10 @@ async def public_register(
 @app.websocket("/ws/{org_id}/{event_id}")
 async def websocket_endpoint(websocket: WebSocket, org_id: int, event_id: str, token: str = Query(...)):
     try:
-        payload = decode_token(token)
         with Session(engine) as session:
-            membership = session.exec(
-                select(OrgMember).where(OrgMember.org_id == org_id, OrgMember.user_id == int(payload["sub"]))
+            user = user_from_token(session, token)
+            membership = user and session.exec(
+                select(OrgMember).where(OrgMember.org_id == org_id, OrgMember.user_id == user.id)
             ).first()
     except Exception:
         membership = None
@@ -1419,7 +1531,7 @@ async def websocket_endpoint(websocket: WebSocket, org_id: int, event_id: str, t
         await websocket.close(code=4003)
         return
 
-    await manager.connect(websocket, org_id, event_id)
+    await manager.connect(websocket, org_id, event_id, membership.user_id)
     await manager.broadcast(org_id, event_id, {
         "type": "presence",
         "users_online": manager.room_size(org_id, event_id),
@@ -1563,72 +1675,9 @@ def _user_dict(user: User) -> dict:
         "email": user.email,
         "name": user.name,
         "avatar": user.avatar_url,
+        "has_password": bool(user.hashed_password),
     }
 
 
 def _slugify(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
-
-
-# ════════════════════════════════════════════════════════════════════════════
-# SERVER-SIDE PDF GENERATION
-# (the web app renders badges in the browser; these remain for API use)
-# ════════════════════════════════════════════════════════════════════════════
-
-def _pdf_response(design_json: str, records: list[dict], filename: str, disposition: str = "attachment"):
-    try:
-        output = io.BytesIO()
-        generate_bulk_pdf(design_json, records, output)
-        output.seek(0)
-    except Exception as e:
-        print(f"PDF generation error: {traceback.format_exc()}")
-        raise HTTPException(500, detail=f"PDF Generation Failed: {e}")
-    return StreamingResponse(
-        output,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
-    )
-
-
-@app.get("/api/orgs/{org_id}/events/{event_id}/pdf")
-def get_event_pdf(
-    org_id: int,
-    event_id: str,
-    session: Session = Depends(get_session),
-    _: OrgMember = Depends(require_org_role("member")),
-):
-    event = _get_event(session, org_id, event_id)
-    if not event.design_id:
-        raise HTTPException(400, "No design linked to this event")
-    design = session.get(BadgeDesign, event.design_id)
-    if not design:
-        raise HTTPException(404, "Design not found")
-    attendees = session.exec(
-        select(Attendee).where(
-            Attendee.org_id == org_id, Attendee.event_id == event_id, Attendee.cancelled == False)  # noqa: E712
-    ).all()
-    if not attendees:
-        raise HTTPException(400, "No attendees found for this event")
-    return _pdf_response(design.design_json, [json.loads(a.data) for a in attendees],
-                         f"badges_{_slugify(event.name) or 'event'}.pdf")
-
-
-@app.get("/api/orgs/{org_id}/attendees/{attendee_id}/pdf")
-def get_attendee_pdf(
-    org_id: int,
-    attendee_id: int,
-    design_id: Optional[int] = None,
-    session: Session = Depends(get_session),
-    _: OrgMember = Depends(require_org_role("member")),
-):
-    att = _get_attendee(session, org_id, attendee_id)
-    target_design_id = design_id
-    if not target_design_id:
-        event = session.exec(
-            select(Event).where(Event.org_id == org_id, Event.eventbrite_id == att.event_id)
-        ).first()
-        target_design_id = event.design_id if event else None
-    design = session.get(BadgeDesign, target_design_id) if target_design_id else None
-    if not design or design.org_id != org_id:
-        raise HTTPException(400, "No design linked to this attendee's event")
-    return _pdf_response(design.design_json, [json.loads(att.data)], "badge.pdf", "inline")

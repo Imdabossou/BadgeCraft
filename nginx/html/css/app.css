@@ -489,6 +489,9 @@ tr:hover td { background: var(--surface2); }
 }
 .auth-btn.primary { background: var(--accent); color: var(--on-accent); }
 .auth-btn.primary:hover { background: var(--accent-dark, #d44020); }
+.auth-link { align-self: center; background: none; border: none; padding: 4px 8px; color: var(--text2); font: inherit; font-size: 12px; text-decoration: underline; cursor: pointer; }
+.auth-link:hover { color: var(--text); }
+.auth-note { margin: 0; font-size: 13px; color: var(--text2); line-height: 1.5; }
 .auth-btn.google {
   background: var(--surface2); border: 1px solid var(--border2); color: var(--text);
   display: flex; align-items: center; justify-content: center; gap: 10px;

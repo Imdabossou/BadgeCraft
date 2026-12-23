@@ -37,7 +37,7 @@
       <span id="auth-invite-text">You've been invited to join an organisation.</span>
     </div>
 
-    <div class="auth-tabs">
+    <div class="auth-tabs" id="auth-tabs">
       <div class="auth-tab active" id="tab-login" onclick="authSwitchTab('login')">Sign in</div>
       <div class="auth-tab" id="tab-register" onclick="authSwitchTab('register')">Create account</div>
     </div>
@@ -55,11 +55,36 @@
       </div>
       <div class="auth-error" id="login-error"></div>
       <button class="auth-btn primary" onclick="authLogin()" id="login-btn">Sign in</button>
+      <button class="auth-link" onclick="authSwitchTab('forgot')">Forgot your password?</button>
       <div class="auth-divider google-only" hidden>or</div>
       <button class="auth-btn google google-only" hidden onclick="authGoogle()">
         <svg width="16" height="16" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.08 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.18 1.48-4.97 2.31-8.16 2.31-6.26 0-11.57-3.59-13.46-8.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>
         Continue with Google
       </button>
+    </div>
+
+    <!-- Forgotten password: ask for a link -->
+    <div class="auth-form hidden" id="form-forgot">
+      <p class="auth-note" id="forgot-note">Enter your email and we'll send you a link to choose a new password.</p>
+      <div class="auth-input-group" id="forgot-fields">
+        <label>Email</label>
+        <input class="auth-input" type="email" id="forgot-email" placeholder="you@example.com" autocomplete="email" onkeydown="if(event.key==='Enter') authForgot()">
+      </div>
+      <div class="auth-error" id="forgot-error"></div>
+      <button class="auth-btn primary" onclick="authForgot()" id="forgot-btn">Send link</button>
+      <button class="auth-link" onclick="authSwitchTab('login')">Back to sign in</button>
+    </div>
+
+    <!-- Opened from a reset link -->
+    <div class="auth-form hidden" id="form-reset">
+      <p class="auth-note">Choose a new password. You'll be signed out on every other device.</p>
+      <div class="auth-input-group">
+        <label>New password</label>
+        <input class="auth-input" type="password" id="reset-password" placeholder="At least 8 characters" autocomplete="new-password" onkeydown="if(event.key==='Enter') authReset()">
+      </div>
+      <div class="auth-error" id="reset-error"></div>
+      <button class="auth-btn primary" onclick="authReset()" id="reset-btn">Save and sign in</button>
+      <button class="auth-link" onclick="authSwitchTab('forgot')">Ask for a new link</button>
     </div>
 
     <!-- Register form -->
@@ -141,6 +166,7 @@
         </div>
         <div class="user-dropdown-actions">
           <div class="user-dropdown-action" onclick="showOrgSettings()">⚙️ Organisation settings &amp; members</div>
+          <div class="user-dropdown-action" id="dd-password" onclick="openPasswordModal()">🔑 Change password</div>
           <div class="user-dropdown-action danger" onclick="authLogout()">← Sign out</div>
         </div>
       </div>
@@ -602,6 +628,28 @@
     <div class="eb-modal-footer">
       <button class="btn" id="gm-cancel-btn" onclick="closeGenericModal()">Cancel</button>
       <button class="btn primary" id="gm-confirm-btn">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── Change password ── -->
+<div class="eb-modal-overlay" id="password-overlay" onclick="if(event.target===this) closePasswordModal()">
+  <div class="eb-modal" style="max-width:420px">
+    <div class="eb-modal-header">
+      <h3>Change password</h3>
+      <button class="modal-x" onclick="closePasswordModal()">&#x2715;</button>
+    </div>
+    <form class="eb-modal-body" id="password-form" onsubmit="event.preventDefault(); changePassword()">
+      <div class="field-group"><label for="pw-current">Current password</label>
+        <input type="password" id="pw-current" autocomplete="current-password"></div>
+      <div class="field-group"><label for="pw-new">New password</label>
+        <input type="password" id="pw-new" placeholder="At least 8 characters" autocomplete="new-password"></div>
+      <p class="hint">You'll stay signed in here and be signed out on every other device.</p>
+      <div class="auth-error" id="pw-error"></div>
+    </form>
+    <div class="eb-modal-footer">
+      <button class="btn" onclick="closePasswordModal()">Cancel</button>
+      <button class="btn primary" type="submit" form="password-form" id="pw-btn">Change password</button>
     </div>
   </div>
 </div>

@@ -45,7 +45,8 @@ For testing Eventbrite sync without the real API, set `EVENTBRITE_API_URL` to po
 | `backend/auth.py` | Accounts, tokens and Google sign-in |
 | `backend/tests/` | API tests, with a pretend Eventbrite. They use a temporary database |
 | `backend/ws_manager.py` | Live updates between desks |
-| `backend/email_utils.py`, `pdf_utils.py` | Invite emails and server-side PDFs |
+| `backend/email_utils.py` | Invite and password reset emails |
+| `backend/reset_password.py` | Command that prints a password reset link, for servers without email |
 | `nginx/html/index.html` | App markup |
 | `nginx/html/js/app.js` | Accounts, events, check-in desk, attendees, printing, settings |
 | `nginx/html/js/designer.js` | Badge designer, layout, preview, PDF export, high-res badge rendering |
