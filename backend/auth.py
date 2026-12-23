@@ -1,7 +1,9 @@
 import os
 import secrets
+import sys
 from datetime import datetime, timedelta
 from typing import Optional
+from urllib.parse import urlencode
 
 import httpx
 from fastapi import Depends, HTTPException, Query
@@ -12,7 +14,13 @@ from sqlmodel import Session, select
 
 from models import User, OrgMember, get_session
 
-SECRET_KEY = os.getenv("SECRET_KEY", secrets.token_hex(32))
+SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
+if not SECRET_KEY or SECRET_KEY.startswith("CHANGE_ME"):
+    # Compose passes an empty value when .env doesn't set one. A throwaway key keeps
+    # the app usable and safe, at the cost of signing everyone out on each restart.
+    print("WARNING: SECRET_KEY is not set in .env. Using a temporary key: "
+          "everyone will be signed out whenever the server restarts.", file=sys.stderr, flush=True)
+    SECRET_KEY = secrets.token_hex(32)
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "10080"))  # 7 days
 
@@ -127,8 +135,7 @@ def google_auth_url(state: str) -> str:
         "state": state,
         "access_type": "offline",
     }
-    query = "&".join(f"{k}={v}" for k, v in params.items())
-    return f"https://accounts.google.com/o/oauth2/v2/auth?{query}"
+    return f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}"
 
 
 async def google_exchange_code(code: str) -> dict:

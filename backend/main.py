@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import json
 import io
@@ -11,15 +12,16 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, Query
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import case, func
+from sqlalchemy import case, func, update
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from auth import (
-    create_access_token, decode_token, get_current_user,
+    GOOGLE_CLIENT_ID, create_access_token, decode_token, get_current_user,
     google_auth_url, google_exchange_code,
     hash_password, verify_password, require_org_role,
 )
@@ -32,7 +34,7 @@ from models import (
 from ws_manager import manager
 from pdf_utils import generate_bulk_pdf
 
-BASE_URL = os.getenv("BASE_URL", "https://badgecraft.example.com")
+BASE_URL = os.getenv("BASE_URL", "https://badgecraft.example.com").rstrip("/")
 EXTRA_ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
 
 @asynccontextmanager
@@ -53,6 +55,34 @@ app.add_middleware(
 
 
 # ════════════════════════════════════════════════════════════════════════════
+# RATE LIMITS (in memory, per client address)
+# ════════════════════════════════════════════════════════════════════════════
+
+LOGIN_LIMIT, LOGIN_WINDOW = 10, 300
+REGISTRATION_LIMIT, REGISTRATION_WINDOW = int(os.getenv("REGISTRATION_LIMIT") or 60), 300
+_hits: dict[str, deque] = {}
+
+
+def _client_ip(request: Request) -> str:
+    return request.headers.get("x-real-ip") or (request.client.host if request.client else "?")
+
+
+def _recent_hits(key: str, window: int) -> int:
+    hits, now = _hits.get(key), time.monotonic()
+    while hits and now - hits[0] > window:
+        hits.popleft()
+    return len(hits or ())
+
+
+def _add_hit(key: str):
+    now = time.monotonic()
+    if len(_hits) > 5000:  # forget addresses that have gone quiet
+        for k in [k for k, h in list(_hits.items()) if not h or now - h[-1] > 600]:
+            _hits.pop(k, None)
+    _hits.setdefault(key, deque()).append(now)
+
+
+# ════════════════════════════════════════════════════════════════════════════
 # AUTH ROUTES
 # ════════════════════════════════════════════════════════════════════════════
 
@@ -67,57 +97,103 @@ class LoginRequest(BaseModel):
     password: str
 
 
+EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+
+
+def _find_user(session: Session, email: str) -> Optional[User]:
+    """Emails match whatever their case. Older versions stored them as typed, so two
+    accounts may differ only by case: an exact match wins."""
+    email = email.strip()
+    users = session.exec(select(User).where(func.lower(User.email) == email.lower()).order_by(User.id)).all()
+    return next((u for u in users if u.email == email), users[0] if users else None)
+
+
+@app.get("/api/auth/config")
+def auth_config():
+    return {"google": bool(GOOGLE_CLIENT_ID)}
+
+
 @app.post("/api/auth/register")
 def register(req: RegisterRequest, session: Session = Depends(get_session)):
-    existing = session.exec(select(User).where(User.email == req.email)).first()
-    if existing:
+    email, name = req.email.strip().lower(), req.name.strip()
+    if not EMAIL_RE.fullmatch(email):
+        raise HTTPException(400, "Please enter a valid email address")
+    if not name:
+        raise HTTPException(400, "Please enter your name")
+    if _find_user(session, email):
         raise HTTPException(400, "Email already registered")
     if len(req.password) < 8:
         raise HTTPException(400, "Password must be at least 8 characters")
     user = User(
-        email=req.email,
-        name=req.name,
+        email=email,
+        name=name[:200],
         hashed_password=hash_password(req.password),
         is_verified=True,  # skip email verification for now
     )
     session.add(user)
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError:  # the same person signed up twice at once (double click)
+        raise HTTPException(400, "Email already registered")
     session.refresh(user)
     token = create_access_token(user.id)
     return {"token": token, "user": _user_dict(user)}
 
 
 @app.post("/api/auth/login")
-def login(req: LoginRequest, session: Session = Depends(get_session)):
-    user = session.exec(select(User).where(User.email == req.email)).first()
+def login(req: LoginRequest, request: Request, session: Session = Depends(get_session)):
+    # Counted per address and account, so one person's typos can't lock out a whole office
+    key = f"login:{_client_ip(request)}:{req.email.strip().lower()[:200]}"
+    if _recent_hits(key, LOGIN_WINDOW) >= LOGIN_LIMIT:
+        raise HTTPException(429, "Too many failed attempts. Please wait a few minutes and try again")
+    user = _find_user(session, req.email)
     if not user or not user.hashed_password or not verify_password(req.password, user.hashed_password):
+        _add_hit(key)
         raise HTTPException(401, "Invalid email or password")
+    _hits.pop(key, None)
     token = create_access_token(user.id)
     return {"token": token, "user": _user_dict(user)}
 
 
+OAUTH_COOKIE = "bc_oauth_state"
+
+
 @app.get("/api/auth/google")
-def google_login():
+def google_login(response: Response):
+    if not GOOGLE_CLIENT_ID:
+        raise HTTPException(400, "Google sign-in isn't set up on this server")
     state = secrets.token_urlsafe(16)
+    # Checked on the way back, so a sign-in can only finish in the browser that started it
+    response.set_cookie(OAUTH_COOKIE, state, max_age=600, httponly=True, samesite="lax",
+                        secure=BASE_URL.startswith("https://"), path="/api/auth/google")
     return {"url": google_auth_url(state)}
 
 
 @app.get("/api/auth/google/callback")
-async def google_callback(code: str, state: str = "", session: Session = Depends(get_session)):
+async def google_callback(request: Request, code: str = "", state: str = "", session: Session = Depends(get_session)):
+    expected = request.cookies.get(OAUTH_COOKIE, "")
+    if not code or not expected or not secrets.compare_digest(state.encode(), expected.encode()):
+        return RedirectResponse("/?error=google_failed")
     try:
         guser = await google_exchange_code(code)
     except Exception:
         return RedirectResponse("/?error=google_failed")
 
     google_id = guser.get("sub")
-    email = guser.get("email", "")
-    name = guser.get("name", email.split("@")[0])
+    email = (guser.get("email") or "").lower()
+    if not google_id or not email or guser.get("email_verified") is not True:
+        return RedirectResponse("/?error=google_failed")
+    name = guser.get("name") or email.split("@")[0]
     avatar = guser.get("picture")
 
     # Find by google_id first, then by email
     user = session.exec(select(User).where(User.google_id == google_id)).first()
     if not user:
-        user = session.exec(select(User).where(User.email == email)).first()
+        user = _find_user(session, email)
+        if user and (user.google_id or user.hashed_password):
+            # Emails aren't verified at sign-up, so whoever chose this account's password
+            # may not own the address. Linking would leave them with access to it.
+            return RedirectResponse("/?error=google_password_account")
     if user:
         user.google_id = google_id
         user.avatar_url = avatar
@@ -134,7 +210,10 @@ async def google_callback(code: str, state: str = "", session: Session = Depends
         session.refresh(user)
 
     token = create_access_token(user.id)
-    return RedirectResponse(f"/?token={token}")
+    # In the fragment, which browsers never send to a server, so it stays out of access logs
+    response = RedirectResponse(f"/#token={token}")
+    response.delete_cookie(OAUTH_COOKIE, path="/api/auth/google")
+    return response
 
 
 @app.get("/api/auth/me")
@@ -170,7 +249,10 @@ def create_org(
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ):
-    slug = _slugify(req.name)
+    name = req.name.strip()[:200]
+    if not name:
+        raise HTTPException(400, "Please enter an organisation name")
+    slug = _slugify(name) or "org"
     # ensure unique slug
     base_slug = slug
     i = 2
@@ -178,7 +260,7 @@ def create_org(
         slug = f"{base_slug}-{i}"
         i += 1
 
-    org = Organisation(name=req.name, slug=slug)
+    org = Organisation(name=name, slug=slug)
     session.add(org)
     session.commit()
     session.refresh(org)
@@ -226,10 +308,10 @@ def update_org(
     org = session.get(Organisation, org_id)
     if not org:
         raise HTTPException(404)
-    if req.name:
-        org.name = req.name
+    if req.name and req.name.strip():
+        org.name = req.name.strip()[:200]
     if req.eventbrite_token is not None:
-        org.eventbrite_token = req.eventbrite_token
+        org.eventbrite_token = req.eventbrite_token.strip() or None
     session.add(org)
     session.commit()
     return {"ok": True}
@@ -243,7 +325,6 @@ def remove_member(
     session: Session = Depends(get_session),
     membership: OrgMember = Depends(require_org_role("admin")),
 ):
-    ROLE_RANK = {"member": 0, "admin": 1, "owner": 2}
     target = session.exec(
         select(OrgMember).where(OrgMember.org_id == org_id, OrgMember.user_id == user_id)
     ).first()
@@ -314,11 +395,11 @@ async def create_invite(
     session.add(invite)
     session.commit()
 
-    if req.email:
-        await send_invite_email(req.email, org.name, current_user.name, code)
+    emailed = bool(req.email) and await send_invite_email(req.email, org.name, current_user.name, code)
 
     return {
         "code": code,
+        "emailed": emailed,
         "link": f"{BASE_URL}/?invite={code}",
         "email": req.email,
         "role": req.role,
@@ -358,11 +439,14 @@ def accept_invite(
     if existing:
         raise HTTPException(409, "Already a member of this organisation")
 
-    member = OrgMember(org_id=invite.org_id, user_id=current_user.id, role=invite.role)
-    session.add(member)
-    invite.used = True
-    invite.used_by = current_user.id
-    session.add(invite)
+    # Claimed in one statement, so two people opening the link together can't both use it
+    claimed = session.exec(
+        update(Invite).where(Invite.id == invite.id, Invite.used == False)  # noqa: E712
+        .values(used=True, used_by=current_user.id)
+    )
+    if not claimed.rowcount:
+        raise HTTPException(404, "Invite not found or already used")
+    session.add(OrgMember(org_id=invite.org_id, user_id=current_user.id, role=invite.role))
     session.commit()
 
     org = session.get(Organisation, invite.org_id)
@@ -424,10 +508,15 @@ def _field_key(s: str) -> str:
 
 def _clean_fields(fields: list[FieldDef]) -> list[dict]:
     out, seen = [], set()
-    for f in fields[:30]:
-        key = _field_key(f.key or f.label)
-        if not key or key in seen:
+    for i, f in enumerate(fields[:30], 1):
+        if not (f.key.strip() or f.label.strip()):
             continue
+        # Two fields with the same label, or a label with no Latin letters, still need their own key
+        base = key = _field_key(f.key) or _field_key(f.label) or f"field_{i}"
+        n = 2
+        while key in seen:
+            key = f"{base[:46]}_{n}"
+            n += 1
         seen.add(key)
         out.append({
             "key": key,
@@ -849,6 +938,34 @@ async def add_attendee(
     return _attendee_dict(a)
 
 
+def _person_name(data: dict) -> str:
+    name = " ".join(x for x in (data.get("first_name"), data.get("last_name")) if x) or data.get("name") or ""
+    return " ".join(name.lower().split())
+
+
+def _match_import(existing: list[Attendee], rows: list[dict]) -> list[Optional[Attendee]]:
+    """Find who each imported row already is, so re-importing a list updates people
+    instead of duplicating them. One email often covers several people (a colleague
+    books for the team), so the name has to match too, unless one side doesn't have one.
+    Nobody is matched twice. A changed name adds a person: a visible duplicate is easy to
+    delete, but someone overwritten is lost."""
+    people = defaultdict(list)
+    for a in existing:
+        data = json.loads(a.data)
+        if data.get("email"):
+            people[data["email"].lower()].append((_person_name(data), a))
+    result = []
+    for r in rows:
+        email = r.get("email", "").lower()
+        candidates = people[email] if email else []
+        name = _person_name(r)
+        i = next((i for i, (n, _) in enumerate(candidates) if n == name), None)
+        if i is None:
+            i = next((i for i, (n, _) in enumerate(candidates) if not n or not name), None)
+        result.append(candidates.pop(i)[1] if i is not None else None)
+    return result
+
+
 @app.post("/api/orgs/{org_id}/events/{event_id}/attendees/import")
 async def import_attendees(
     org_id: int,
@@ -869,35 +986,23 @@ async def import_attendees(
             session.delete(a)
         existing = []
 
-    # Re-importing the same list updates people (matched by email) instead of duplicating them
-    by_email = {}
-    for a in existing:
-        email = json.loads(a.data).get("email", "").lower()
-        if email:
-            by_email[email] = a
-
+    rows = [data for data in map(_clean_data, req.rows) if any(data.values())]
+    matches = _match_import(existing, rows)
     added = updated = 0
-    for raw in req.rows:
-        data = _clean_data(raw)
-        if not any(data.values()):
-            continue
-        match = by_email.get(data.get("email", "").lower()) if data.get("email") else None
+    for data, match in zip(rows, matches):
         if match:
             match.data = json.dumps({**json.loads(match.data), **data})
             match.synced_at = datetime.utcnow()
             session.add(match)
             updated += 1
         else:
-            a = Attendee(
+            session.add(Attendee(
                 org_id=org_id,
                 event_id=event_id,
                 eventbrite_attendee_id=f"csv-{secrets.token_hex(6)}",
                 data=json.dumps(data),
                 source="csv",
-            )
-            session.add(a)
-            if data.get("email"):
-                by_email[data["email"].lower()] = a
+            ))
             added += 1
     session.commit()
     await _push_reload(org_id, event_id)
@@ -916,6 +1021,16 @@ async def update_attendee(
     data = _clean_data(req.data)
     if not any(data.values()):
         raise HTTPException(400, "Enter at least one detail for the attendee")
+    old = json.loads(a.data)
+    # Eventbrite rows also hold the full name, which badges and the desk use. Keep it in
+    # step when only the first or last name was corrected.
+    def full(d):
+        return " ".join(x for x in (d.get("first_name"), d.get("last_name")) if x)
+    if old.get("name") and data.get("name") == old["name"] == full(old) and full(data):
+        data["name"] = full(data)
+    changed = {k for k in {*old, *data} if old.get(k, "") != data.get(k, "")}
+    if a.source == "eventbrite" and changed:
+        a.edited_json = json.dumps(sorted(changed | set(json.loads(a.edited_json or "[]"))))
     a.data = json.dumps(data)
     session.add(a)
     session.commit()
@@ -1034,6 +1149,15 @@ async def mark_checked_in(
     return await set_attendee_status(org_id, attendee_id, req, current_user, session, m)
 
 
+def _csv_safe(value: Any) -> str:
+    """Anyone can type into the public form, and spreadsheets run cells that start like a
+    formula. A leading ' makes them plain text. Phone numbers such as +44 20 are left alone."""
+    value = "" if value is None else str(value)  # early versions stored numbers and nulls
+    if value[:1] in ("=", "@", "\t", "\r") or (value[:1] in ("+", "-") and not re.fullmatch(r"[+-][\d\s().-]*", value)):
+        return "'" + value
+    return value
+
+
 @app.get("/api/orgs/{org_id}/events/{event_id}/attendees.csv")
 def export_attendees_csv(
     org_id: int,
@@ -1050,20 +1174,19 @@ def export_attendees_csv(
     ).all()}
 
     rows = [json.loads(a.data) for a in attendees]
+    used = {k: None for r in rows for k, v in r.items() if v}  # a dict keeps the order
     columns = [f["key"] for f in _event_fields(event)]
-    for key in CORE_FIELDS + [k for r in rows for k in r]:
-        if key not in columns and any(r.get(key) for r in rows):
-            columns.append(key)
+    columns += [k for k in dict.fromkeys([*CORE_FIELDS, *used]) if k in used and k not in columns]
     status_cols = ["source", "cancelled", "checked_in", "checked_in_at", "checked_in_by", "printed", "print_count"]
 
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(columns + status_cols)
     for a, r in zip(attendees, rows):
-        writer.writerow([r.get(c, "") for c in columns] + [
+        writer.writerow([_csv_safe(r.get(c, "")) for c in columns] + [
             a.source, "yes" if a.cancelled else "", "yes" if a.checked_in else "no",
             a.checked_in_at.strftime("%Y-%m-%d %H:%M:%S") if a.checked_in_at else "",
-            names.get(a.checked_in_by, ""), "yes" if a.printed else "no", a.print_count or 0,
+            _csv_safe(names.get(a.checked_in_by, "")), "yes" if a.printed else "no", a.print_count or 0,
         ])
     filename = f"attendees_{_slugify(event.name) or 'event'}.csv"
     return StreamingResponse(
@@ -1079,6 +1202,11 @@ def export_attendees_csv(
 
 class EventbriteImportRequest(BaseModel):
     eventbrite_event_id: str
+
+
+# One sync per event at a time: a double click, or two desks syncing together, would
+# otherwise both see "not imported yet" and create the event twice.
+_sync_locks: dict[tuple, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
 async def _sync_eventbrite(session: Session, org: Organisation, event: Event) -> dict:
@@ -1117,7 +1245,9 @@ async def _sync_eventbrite(session: Session, org: Organisation, event: Event) ->
             by_ext[ext] = a
             added += 1
         else:
-            a.data = json.dumps({**json.loads(a.data), **row})
+            # Corrections made at the desk win over Eventbrite's copy
+            edited = set(json.loads(a.edited_json or "[]"))
+            a.data = json.dumps({**json.loads(a.data), **{k: v for k, v in row.items() if k not in edited}})
             a.cancelled = is_canc
             a.synced_at = now
             updated += 1
@@ -1159,10 +1289,11 @@ async def eventbrite_import(
     eb_id = req.eventbrite_event_id.strip()
     if not eb_id.isdigit():
         raise HTTPException(400, "Invalid Eventbrite event id")
-    event = session.exec(select(Event).where(Event.org_id == org_id, Event.eventbrite_id == eb_id)).first()
-    if not event:
-        event = Event(org_id=org_id, eventbrite_id=eb_id, name=f"Event {eb_id}", source="eventbrite")
-    result = await _sync_eventbrite(session, org, event)
+    async with _sync_locks[(org_id, eb_id)]:
+        event = session.exec(select(Event).where(Event.org_id == org_id, Event.eventbrite_id == eb_id)).first()
+        if not event:
+            event = Event(org_id=org_id, eventbrite_id=eb_id, name=f"Event {eb_id}", source="eventbrite")
+        result = await _sync_eventbrite(session, org, event)
     return {"event": _event_dict(event, _event_counts(session, org_id, eb_id).get(eb_id)), "sync": result}
 
 
@@ -1176,7 +1307,8 @@ async def eventbrite_sync(
     event = _get_event(session, org_id, event_id)
     if event.source != "eventbrite":
         raise HTTPException(400, "This event is not linked to Eventbrite")
-    result = await _sync_eventbrite(session, session.get(Organisation, org_id), event)
+    async with _sync_locks[(org_id, event_id)]:
+        result = await _sync_eventbrite(session, session.get(Organisation, org_id), event)
     return {"event": _event_dict(event, _event_counts(session, org_id, event_id).get(event_id)), "sync": result}
 
 
@@ -1190,17 +1322,12 @@ class PublicRegisterRequest(BaseModel):
     website: str = ""          # honeypot: hidden field that only bots fill in
 
 
-_register_hits: dict[str, deque] = defaultdict(deque)
-
-
-def _rate_limit(request: Request, limit: int = 20, window: int = 300):
-    ip = request.headers.get("x-real-ip") or (request.client.host if request.client else "?")
-    hits, now = _register_hits[ip], time.monotonic()
-    while hits and now - hits[0] > window:
-        hits.popleft()
-    if len(hits) >= limit:
-        raise HTTPException(429, "Too many registrations from this device — please ask at reception")
-    hits.append(now)
+def _rate_limit(request: Request):
+    # Everyone at a venue usually shares one public address, so this has to allow a busy kiosk
+    key = f"register:{_client_ip(request)}"
+    if _recent_hits(key, REGISTRATION_WINDOW) >= REGISTRATION_LIMIT:
+        raise HTTPException(429, "Too many registrations from this network. Please wait a few minutes or ask at reception")
+    _add_hit(key)
 
 
 def _public_event(session: Session, code: str) -> Event:
@@ -1243,7 +1370,7 @@ async def public_register(
     for key, f in allowed.items():
         if f["type"] == "select" and data.get(key) and f["options"] and data[key] not in f["options"]:
             raise HTTPException(400, f"Please choose a valid option for {f['label']}")
-        if f["type"] == "email" and data.get(key) and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", data[key]):
+        if f["type"] == "email" and data.get(key) and not EMAIL_RE.fullmatch(data[key]):
             raise HTTPException(400, f"Please enter a valid {f['label'].lower()}")
     if not any(data.values()):
         raise HTTPException(400, "Please fill in your details")
@@ -1287,6 +1414,8 @@ async def websocket_endpoint(websocket: WebSocket, org_id: int, event_id: str, t
     except Exception:
         membership = None
     if not membership:
+        # Browsers only see the close code if the connection was accepted first
+        await websocket.accept()
         await websocket.close(code=4003)
         return
 
@@ -1316,6 +1445,13 @@ class SaveDesignRequest(BaseModel):
     design_json: str
 
 
+def _design_name(name: str) -> str:
+    name = name.strip()[:200]
+    if not name:
+        raise HTTPException(400, "Please name the design")
+    return name
+
+
 @app.get("/api/orgs/{org_id}/designs")
 def list_designs(
     org_id: int,
@@ -1325,7 +1461,7 @@ def list_designs(
     designs = session.exec(
         select(BadgeDesign).where(BadgeDesign.org_id == org_id)
     ).all()
-    return [{"id": d.id, "name": d.name, "updated_at": d.updated_at.isoformat()} for d in designs]
+    return [{"id": d.id, "name": d.name, "updated_at": _iso(d.updated_at)} for d in designs]
 
 
 @app.post("/api/orgs/{org_id}/designs")
@@ -1338,7 +1474,7 @@ def save_design(
 ):
     design = BadgeDesign(
         org_id=org_id,
-        name=req.name,
+        name=_design_name(req.name),
         design_json=req.design_json,
         created_by=current_user.id,
     )
@@ -1362,7 +1498,7 @@ def get_design(
 
 
 @app.delete("/api/orgs/{org_id}/designs/{design_id}")
-def delete_design(
+async def delete_design(
     org_id: int,
     design_id: int,
     session: Session = Depends(get_session),
@@ -1371,8 +1507,20 @@ def delete_design(
     d = session.get(BadgeDesign, design_id)
     if not d or d.org_id != org_id:
         raise HTTPException(404)
+    # Events must not keep pointing at a design that's gone
+    for event in session.exec(select(Event).where(Event.org_id == org_id)).all():
+        if event.design_id == design_id:
+            event.design_id = None
+            session.add(event)
+        if event.design_rules_json:
+            r = json.loads(event.design_rules_json)
+            rules = {k: v for k, v in r["rules"].items() if v != design_id}
+            if rules != r["rules"]:
+                event.design_rules_json = json.dumps({**r, "rules": rules}) if rules else None
+                session.add(event)
     session.delete(d)
     session.commit()
+    await manager.broadcast_org(org_id, {"type": "design_deleted", "id": design_id})
     return {"ok": True}
 
 
@@ -1382,7 +1530,7 @@ class UpdateDesignRequest(BaseModel):
 
 
 @app.patch("/api/orgs/{org_id}/designs/{design_id}")
-def update_design(
+async def update_design(
     org_id: int,
     design_id: int,
     req: UpdateDesignRequest,
@@ -1393,13 +1541,15 @@ def update_design(
     if not design or design.org_id != org_id:
         raise HTTPException(404, "Design not found")
     if req.name is not None:
-        design.name = req.name
+        design.name = _design_name(req.name)
     if req.design_json is not None:
         design.design_json = req.design_json
     design.updated_at = datetime.utcnow()
     session.add(design)
     session.commit()
     session.refresh(design)
+    # Other desks keep designs in memory for printing, so tell them this one changed
+    await manager.broadcast_org(org_id, {"type": "design", "id": design.id})
     return {"id": design.id, "name": design.name}
 
 
@@ -1436,7 +1586,7 @@ def _pdf_response(design_json: str, records: list[dict], filename: str, disposit
     return StreamingResponse(
         output,
         media_type="application/pdf",
-        headers={"Content-Disposition": f"{disposition}; filename={filename}"},
+        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
     )
 
 
@@ -1454,12 +1604,13 @@ def get_event_pdf(
     if not design:
         raise HTTPException(404, "Design not found")
     attendees = session.exec(
-        select(Attendee).where(Attendee.org_id == org_id, Attendee.event_id == event_id)
+        select(Attendee).where(
+            Attendee.org_id == org_id, Attendee.event_id == event_id, Attendee.cancelled == False)  # noqa: E712
     ).all()
     if not attendees:
         raise HTTPException(400, "No attendees found for this event")
     return _pdf_response(design.design_json, [json.loads(a.data) for a in attendees],
-                         f"badges_{_slugify(event.name)}.pdf")
+                         f"badges_{_slugify(event.name) or 'event'}.pdf")
 
 
 @app.get("/api/orgs/{org_id}/attendees/{attendee_id}/pdf")

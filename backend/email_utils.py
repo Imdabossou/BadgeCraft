@@ -1,3 +1,4 @@
+import html as html_lib
 import os
 import aiosmtplib
 from email.mime.multipart import MIMEMultipart
@@ -11,14 +12,16 @@ FROM_EMAIL = os.getenv("FROM_EMAIL", "noreply@badgecraft.example.com")
 BASE_URL = os.getenv("BASE_URL", "https://badgecraft.example.com")
 
 
-async def send_invite_email(to_email: str, org_name: str, inviter_name: str, invite_code: str):
+async def send_invite_email(to_email: str, org_name: str, inviter_name: str, invite_code: str) -> bool:
+    """Returns whether the email went out. The invite link works either way."""
     if not SMTP_HOST:
-        # Email not configured — skip silently (invite link still works)
-        print(f"[email] SMTP not configured. Invite link: {BASE_URL}/?invite={invite_code}")
-        return
+        return False
 
     invite_url = f"{BASE_URL}/?invite={invite_code}"
 
+    # Names are chosen by users, so they can't be trusted as HTML or header text
+    subject_org = " ".join(org_name.split())
+    org_name, inviter_name = html_lib.escape(org_name), html_lib.escape(inviter_name)
     html = f"""
     <!DOCTYPE html>
     <html>
@@ -43,16 +46,23 @@ async def send_invite_email(to_email: str, org_name: str, inviter_name: str, inv
     """
 
     msg = MIMEMultipart("alternative")
-    msg["Subject"] = f"Invitation to join {org_name} on BadgeCraft"
+    msg["Subject"] = f"Invitation to join {subject_org} on BadgeCraft"
     msg["From"] = FROM_EMAIL
     msg["To"] = to_email
     msg.attach(MIMEText(html, "html"))
 
-    await aiosmtplib.send(
-        msg,
-        hostname=SMTP_HOST,
-        port=SMTP_PORT,
-        username=SMTP_USER,
-        password=SMTP_PASS,
-        start_tls=True,
-    )
+    tls = {"use_tls": True} if SMTP_PORT == 465 else {"start_tls": True}
+    try:
+        await aiosmtplib.send(
+            msg,
+            hostname=SMTP_HOST,
+            port=SMTP_PORT,
+            username=SMTP_USER or None,
+            password=SMTP_PASS or None,
+            timeout=20,
+            **tls,
+        )
+    except (aiosmtplib.SMTPException, OSError, ValueError) as e:
+        print(f"[email] Could not send invite: {type(e).__name__}: {e}", flush=True)
+        return False
+    return True

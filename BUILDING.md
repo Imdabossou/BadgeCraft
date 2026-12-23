@@ -26,6 +26,7 @@ CI runs:
 ```sh
 cd backend
 pipx run ruff check --select E9,F .    # syntax errors and pyflakes
+pip install pytest && python -m pytest tests
 uvicorn main:app --port 8000 &         # must start and serve /openapi.json
 docker build -t badgecraft-backend-ci .
 ```
@@ -42,10 +43,11 @@ For testing Eventbrite sync without the real API, set `EVENTBRITE_API_URL` to po
 | `backend/models.py` | Database models and the automatic column migration |
 | `backend/eventbrite.py` | Eventbrite API client and attendee mapping |
 | `backend/auth.py` | Accounts, tokens and Google sign-in |
+| `backend/tests/` | API tests, with a pretend Eventbrite. They use a temporary database |
 | `backend/ws_manager.py` | Live updates between desks |
 | `backend/email_utils.py`, `pdf_utils.py` | Invite emails and server-side PDFs |
 | `nginx/html/index.html` | App markup |
 | `nginx/html/js/app.js` | Accounts, events, check-in desk, attendees, printing, settings |
 | `nginx/html/js/designer.js` | Badge designer, layout, preview, PDF export, high-res badge rendering |
 | `nginx/html/register.html`, `js/register.js` | Public registration and kiosk page (`/r/<code>`) |
-| `nginx/html/js/vendor/` | jsPDF, JSZip and QRCode.js, served locally. See its README for versions and how to update |
+| `nginx/html/js/vendor/` | jsPDF, JSZip and qrcode-generator, served locally. See its README for versions and how to update |

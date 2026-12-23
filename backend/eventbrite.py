@@ -103,13 +103,21 @@ def flatten_attendee(att: dict) -> dict:
         "work_phone": p.get("work_phone") or "",
         "website": p.get("website") or "",
         "order_id": str(att.get("order_id") or ""),
-        "barcode": ((att.get("barcodes") or [{}])[0] or {}).get("barcode", ""),
+        "barcode": ((att.get("barcodes") or [{}])[0] or {}).get("barcode") or "",
     }
     if home:
         row["city"] = home.get("city") or ""
         row["country"] = home.get("country") or ""
+    asked = set()
     for ans in att.get("answers") or []:
-        row[question_key(ans.get("question"))] = ans.get("answer") or ""
+        # Long or non-Latin questions can shorten to the same key; keep every answer
+        base = key = question_key(ans.get("question"))
+        n = 2
+        while key in asked:
+            key = f"{base}_{n}"
+            n += 1
+        asked.add(key)
+        row[key] = ans.get("answer") or ""
     return {k: str(v) for k, v in row.items()}
 
 

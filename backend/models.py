@@ -86,6 +86,7 @@ class Attendee(SQLModel, table=True):
     event_id: str = Field(index=True)              # Event.eventbrite_id
     eventbrite_attendee_id: str = Field(index=True)  # external id (Eventbrite attendee id or generated)
     data: str                                       # JSON blob of all fields
+    edited_json: Optional[str] = None               # keys changed by hand, which a re-sync must not overwrite
     source: str = Field(default="import")          # eventbrite | csv | manual | walk_in | registration | import
     cancelled: bool = False                         # cancelled/refunded on Eventbrite
     printed: bool = False
