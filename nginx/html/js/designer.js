@@ -11,7 +11,7 @@ let state = {
 let canvasScale = 1, badgeWpx = 0, badgeHpx = 0, isDragging = false, dragOffX = 0, dragOffY = 0;
 const canvas = document.getElementById('badge-canvas');
 const ctx = canvas.getContext('2d');
-const imageCache = {}, qrCache = {};
+const imageCache = {}, qrCache = new Map();
 
 function wrapTextToLines(text, maxWidth, measureFn) {
   const lines = [];
@@ -30,7 +30,12 @@ function wrapTextToLines(text, maxWidth, measureFn) {
 // Replace {{field}} placeholders. With a record, missing fields print blank
 // rather than the raw placeholder; without one (design mode) they stay visible.
 function fillVars(text, record) {
-  return (text || '').replace(/\{\{(.+?)\}\}/g, (m, k) => record ? (record[k.trim()] ?? '') : m);
+  return String(text || '').replace(/\{\{(.+?)\}\}/g, (m, k) => {
+    if (!record) return m;
+    k = k.trim();
+    // Eventbrite guests have a full name; walk-ins and CSV guests may only have the two halves
+    return record[k] || (k === 'name' ? recordName(record) : '');
+  });
 }
 
 function textFont(el, size) { return `${el.fontStyle||''} ${el.fontWeight||'normal'} ${size}px ${el.fontFamily||'sans-serif'}`; }
@@ -70,7 +75,9 @@ function openGenericModal(title, message, { input = null, cancel = true, okLabel
   };
   btn.onclick = confirm;
   inputEl.onkeydown = e => { if (e.key === 'Enter') confirm(); };
-  gmOnDismiss = null;
+  // Anything still waiting on the modal this one replaces counts as dismissed
+  const replaced = gmOnDismiss; gmOnDismiss = null;
+  if (replaced) replaced();
   document.getElementById('generic-modal-overlay').style.display = 'flex';
   setTimeout(() => (input !== null ? inputEl : btn).focus(), 50);
 }
@@ -134,13 +141,15 @@ function updateDuplexUI() {
   document.getElementById('side-switcher').style.display = state.duplex ? 'block' : 'none';
   document.getElementById('duplex-layout-row').style.display = state.duplex ? 'flex' : 'none';
   if (!state.duplex && state.currentSide === 'back') { setSide('front'); }
+  document.getElementById('side-btn-front').classList.toggle('active', state.currentSide !== 'back');
+  document.getElementById('side-btn-back').classList.toggle('active', state.currentSide === 'back');
 }
 
 function updatePage() {
   state.pageW = +document.getElementById('page-w').value || 210;
   state.pageH = +document.getElementById('page-h').value || 297;
-  state.cols = +document.getElementById('cols').value || 1;
-  state.rows = +document.getElementById('rows').value || 1;
+  state.cols = Math.max(1, Math.floor(+document.getElementById('cols').value) || 1);
+  state.rows = Math.max(1, Math.floor(+document.getElementById('rows').value) || 1);
   state.marginTop = +document.getElementById('margin-t').value || 0;
   state.marginRight = +document.getElementById('margin-r').value || 0;
   state.marginBottom = +document.getElementById('margin-b').value || 0;
@@ -184,24 +193,55 @@ function updatePage() {
   updateLayoutPreview(); redraw(); saveToLocal();
 }
 
-function getSlotInfo(i, recordsCount) {
-  if (!state.duplex) return { recordIdx: i, isBack: false, valid: i < recordsCount };
-  const bpp = state.cols * state.rows;
-  const pageIdx = Math.floor(i / bpp);
-  const localIdx = i % bpp;
-  let recordIdx, isBack;
-  if (state.duplexLayout === 'horizontal') {
-    recordIdx = pageIdx * Math.floor(bpp / 2) + Math.floor(localIdx / 2);
-    isBack = localIdx % 2 === 1;
-  } else {
-    const r = Math.floor(localIdx / state.cols);
-    const c = localIdx % state.cols;
-    const pairRow = Math.floor(r / 2);
-    isBack = r % 2 === 1;
-    recordIdx = pageIdx * (state.cols * Math.floor(state.rows / 2)) + (pairRow * state.cols + c);
-    if (r === state.rows - 1 && state.rows % 2 === 1) return { valid: false };
+// ─── SHEET LAYOUT ───────────────────────────────────────────────
+// One place decides which badge goes where, so the preview, sheet printing and PDF
+// export always agree. Double-sided badges sit next to each other (or one above the
+// other) to be folded; a column or row left without a partner stays empty.
+function sheetPairing(d) {
+  if (!d.duplex) return 'single';
+  const across = d.cols >= 2, down = d.rows >= 2;
+  if (d.duplexLayout === 'vertical') return down ? 'vertical' : across ? 'horizontal' : 'pages';
+  return across ? 'horizontal' : down ? 'vertical' : 'pages';
+}
+
+function badgesPerSheet(d) {
+  switch (sheetPairing(d)) {
+    case 'horizontal': return Math.floor(d.cols / 2) * d.rows;
+    case 'vertical': return d.cols * Math.floor(d.rows / 2);
+    case 'pages': return 0.5; // one badge fills the sheet: front, then back on the next
+    default: return d.cols * d.rows;
   }
-  return { recordIdx, isBack, valid: recordIdx < recordsCount };
+}
+
+function sheetCount(d, records) { return Math.ceil(records / badgesPerSheet(d)); }
+
+// → [{ slot, recordIdx, side }] for one sheet
+function sheetSlots(d, sheet, records) {
+  const mode = sheetPairing(d), per = badgesPerSheet(d), out = [];
+  if (mode === 'pages') return [{ slot: 0, recordIdx: Math.floor(sheet / 2), side: sheet % 2 ? 'back' : 'front' }];
+  for (let k = 0; k < per && sheet * per + k < records; k++) {
+    const recordIdx = sheet * per + k;
+    if (mode === 'single') { out.push({ slot: k, recordIdx, side: 'front' }); continue; }
+    let front, back;
+    if (mode === 'horizontal') {
+      const pairs = Math.floor(d.cols / 2);
+      front = Math.floor(k / pairs) * d.cols + (k % pairs) * 2;
+      back = front + 1;
+    } else {
+      front = Math.floor(k / d.cols) * 2 * d.cols + (k % d.cols);
+      back = front + d.cols;
+    }
+    out.push({ slot: front, recordIdx, side: 'front' }, { slot: back, recordIdx, side: 'back' });
+  }
+  return out;
+}
+
+// Top-left corner of a slot, in mm
+function slotPosition(d, slot) {
+  return {
+    x: d.marginLeft + (slot % d.cols) * (d.badgeW + d.gap),
+    y: d.marginTop + Math.floor(slot / d.cols) * (d.badgeH + d.gap),
+  };
 }
 
 function updateLayoutPreview() {
@@ -211,12 +251,12 @@ function updateLayoutPreview() {
   outline.style.width = (state.pageW * scale) + 'px'; outline.style.height = (state.pageH * scale) + 'px';
   let h = '';
   const bpp = state.cols * state.rows;
+  const sides = Object.fromEntries(sheetSlots(state, 0, bpp).map(s => [s.slot, s.side.toUpperCase()]));
   for (let i=0; i<bpp; i++) {
       const r = Math.floor(i / state.cols), c = i % state.cols;
       const x = state.marginLeft + c*(state.badgeW+state.gap), y = state.marginTop + r*(state.badgeH+state.gap);
       const fits = (x+state.badgeW <= state.pageW-state.marginRight+0.1) && (y+state.badgeH <= state.pageH-state.marginBottom+0.1);
-      const info = getSlotInfo(i, 999999);
-      let label = (state.duplex && info.valid) ? (info.isBack ? "BACK" : "FRONT") : "";
+      const label = state.duplex ? (sides[i] || '') : '';
       h += `<div class="badge-slot" style="left:${x*scale}px; top:${y*scale}px; width:${state.badgeW*scale}px; height:${state.badgeH*scale}px; border-color:${fits?'var(--accent)':'var(--danger)'}">${label}</div>`;
   }
   h += `<div style="position:absolute; border:1px dashed rgba(255,0,0,0.3); left:${state.marginLeft*scale}px; top:${state.marginTop*scale}px; right:${state.marginRight*scale}px; bottom:${state.marginBottom*scale}px; pointer-events:none"></div>`;
@@ -270,11 +310,13 @@ function getVCardData(record, mappings) {
   const fn = [firstName, lastName].filter(Boolean).join(' ');
   if (!fn && !org && !title && !tel && !email) return '';
 
+  // Commas, semicolons and line breaks separate values in a vCard ("Smith; Sons, Ltd")
+  const v = s => String(s).replace(/[\\,;]/g, '\\$&').replace(/\r?\n/g, '\\n');
   let lines = ['BEGIN:VCARD', 'VERSION:3.0'];
-  if (fn) lines.push(`FN:${fn}`);
-  if (lastName || firstName) lines.push(`N:${lastName};${firstName};;;`);
-  if (org) lines.push(`ORG:${org}`);
-  if (title) lines.push(`TITLE:${title}`);
+  if (fn) lines.push(`FN:${v(fn)}`);
+  if (lastName || firstName) lines.push(`N:${v(lastName)};${v(firstName)};;;`);
+  if (org) lines.push(`ORG:${v(org)}`);
+  if (title) lines.push(`TITLE:${v(title)}`);
   
   if (tel) {
     let t = tel.trim();
@@ -335,8 +377,7 @@ function drawElement(el, ctx, record) {
     if (el.mappings && record) {
       fData = getVCardData(record, el.mappings);
     } else if (fData.includes('{{') && record) { fData = fillVars(fData, record); }
-    if(fData) { const q = getQRImage(fData); if(q && q.complete) ctx.drawImage(q, el.x, el.y, el.w, el.h); }
-    else { ctx.strokeStyle = '#ccc'; ctx.setLineDash([2, 2]); ctx.strokeRect(el.x, el.y, el.w, el.h); ctx.setLineDash([]); }
+    if (!fData || !drawQR(ctx, fData, el.x, el.y, el.w, el.h)) { ctx.strokeStyle = '#ccc'; ctx.setLineDash([2, 2]); ctx.strokeRect(el.x, el.y, el.w, el.h); ctx.setLineDash([]); }
   } else if (el.type === 'image') {
     if (el.src) {
       const img = imageCache[el.src];
@@ -364,68 +405,44 @@ function redraw() {
   }
 }
 
-function getQRImage(data) {
-  const key = `qr_${data}`; if (qrCache[key]) return qrCache[key];
-  const div = document.createElement('div');
-  try { new QRCode(div, { text: data, width: 256, height: 256, colorDark: "#000000", colorLight: "#ffffff", correctLevel: QRCode.CorrectLevel.M }); } catch(e) { return null; }
-  const qcan = div.querySelector('canvas');
-  if (qcan) {
-    const img = new Image(); img.src = qcan.toDataURL();
-    img.onload = () => redraw();
-    qrCache[key] = img; return img;
+// ─── QR CODES ───────────────────────────────────────────────────
+qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8']; // names aren't only ASCII
+
+function getQR(data) {
+  if (!qrCache.has(data)) {
+    if (qrCache.size > 2000) qrCache.clear();
+    let qr = null;
+    try { qr = qrcode(0, 'M'); qr.addData(data); qr.make(); } catch (e) { qr = null; } // more than a QR code can hold
+    qrCache.set(data, qr);
   }
-  return null;
+  return qrCache.get(data);
 }
 
-// Async version for export — returns a Promise<HTMLImageElement> that resolves once loaded
-function getQRImageAsync(data) {
-  const key = `qr_${data}`;
-  if (qrCache[key] && qrCache[key].complete && qrCache[key].naturalWidth > 0) {
-    return Promise.resolve(qrCache[key]);
-  }
-  return new Promise((resolve) => {
-    // If already in cache but not yet loaded, wait for it
-    if (qrCache[key]) {
-      const existing = qrCache[key];
-      if (existing.complete) { resolve(existing); return; }
-      existing.addEventListener('load', () => resolve(existing), { once: true });
-      existing.addEventListener('error', () => resolve(null), { once: true });
-      return;
+// Drawn as shapes, so it's sharp at any size. Returns false if the text doesn't fit in a QR code.
+function drawQR(ctx, data, x, y, w, h = w) {
+  const qr = getQR(data);
+  if (!qr) return false;
+  const n = qr.getModuleCount(), mw = w / n, mh = h / n;
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = '#000000'; ctx.beginPath();
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      let run = 0;
+      while (c + run < n && qr.isDark(r, c + run)) run++;
+      if (run) { ctx.rect(x + c * mw, y + r * mh, run * mw, mh); c += run; }
     }
-    const div = document.createElement('div');
-    try {
-      new QRCode(div, { text: data, width: 256, height: 256, colorDark: "#000000", colorLight: "#ffffff", correctLevel: QRCode.CorrectLevel.M });
-    } catch(e) { resolve(null); return; }
-    const qcan = div.querySelector('canvas');
-    if (!qcan) { resolve(null); return; }
-    const img = new Image();
-    img.onload = () => { qrCache[key] = img; resolve(img); };
-    img.onerror = () => resolve(null);
-    img.src = qcan.toDataURL();
-  });
+  }
+  ctx.fill();
+  return true;
 }
 
-// Pre-generate all QR images needed for an array of records + elements, returns when all are loaded
-async function preloadQRImages(records, elements) {
-  const promises = [];
-  for (const el of elements) {
-    if (el.type !== 'qr') continue;
-    for (const record of records) {
-      let fData = el.qrData || '';
-      if (el.mappings && record) {
-        fData = getVCardData(record, el.mappings);
-      } else if (fData.includes('{{') && record) {
-        fData = fillVars(fData, record);
-      }
-      if (fData) promises.push(getQRImageAsync(fData));
-    }
-  }
-  // Process in batches of 20 to avoid overwhelming the browser
-  const batchSize = 20;
-  for (let i = 0; i < promises.length; i += batchSize) {
-    await Promise.all(promises.slice(i, i + batchSize));
-    await new Promise(r => setTimeout(r, 0)); // yield to UI
-  }
+function qrCanvas(data, size, margin = 0) {
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const cx = c.getContext('2d');
+  cx.fillStyle = '#ffffff'; cx.fillRect(0, 0, size, size);
+  drawQR(cx, data, margin, margin, size - 2 * margin);
+  return c;
 }
 
 const imageLoading = {};
@@ -447,17 +464,31 @@ function loadImageToCache(src) {
     img.src = src;
   });
 }
+// Phone photos are far larger than a badge can show, and the image is stored inside the
+// design, so bring them down to what 300 DPI printing can use.
+async function shrinkImage(src, max = 1600) {
+  if (!/^data:image\/(png|jpeg|webp)/.test(src)) return src;
+  const img = new Image();
+  img.src = src;
+  try { await img.decode(); } catch { return src; }
+  const scale = max / Math.max(img.naturalWidth, img.naturalHeight);
+  if (scale >= 1) return src;
+  const c = document.createElement('canvas');
+  c.width = Math.round(img.naturalWidth * scale); c.height = Math.round(img.naturalHeight * scale);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  return src.startsWith('data:image/jpeg') ? c.toDataURL('image/jpeg', 0.92) : c.toDataURL('image/png');
+}
 function handleImageUpload(e) {
   const file = e.target.files[0]; if(!file) return;
   const reader = new FileReader();
-  reader.onload = (ev) => { updateProp('src', ev.target.result); };
+  reader.onload = async ev => { updateProp('src', await shrinkImage(ev.target.result)); renderProps(); };
   reader.readAsDataURL(file);
 }
 
 function renderLayers() {
   const l = document.getElementById('layers-list');
   if(!state.elements.length) { l.innerHTML = '<div style="font-size:12px;opacity:0.5;padding:4px">No layers</div>'; return; }
-  l.innerHTML = [...state.elements].reverse().map(el => `<div class="layer-item ${el.id===state.selectedId?'selected':''}" onclick="selectLayer(${el.id})"><div class="layer-dot" style="background:${el.fill||el.color||el.stroke||'#888'}"></div><span class="layer-name">${esc(el.name)}</span><button class="layer-del" onclick="delLayer(event, ${el.id})">✕</button></div>`).join('');
+  l.innerHTML = [...state.elements].reverse().map(el => `<div class="layer-item ${el.id===state.selectedId?'selected':''}" onclick="selectLayer(${el.id})"><div class="layer-dot" style="background:${esc(el.fill||el.color||el.stroke||'#888')}"></div><span class="layer-name">${esc(el.name)}</span><button class="layer-del" onclick="delLayer(event, ${el.id})">✕</button></div>`).join('');
 }
 function selectLayer(id) { state.selectedId=id; redraw(); renderProps(); renderLayers(); updateStatus(); }
 function delLayer(e, id) { e.stopPropagation(); state.elements = state.elements.filter(el => el.id !== id); if (state.selectedId === id) state.selectedId = null; redraw(); renderLayers(); renderProps(); updateStatus(); saveToLocal(); }
@@ -476,7 +507,7 @@ function renderProps() {
     h += `<div class="prop-row"><label>Text</label><textarea oninput="updateProp('text',this.value)">${esc(el.text)}</textarea></div>`;
     h += `<div class="prop-row"><label>Font</label><select onchange="updateProp('fontFamily',this.value)"><option value="DM Sans, sans-serif" ${el.fontFamily.includes('DM Sans')?'selected':''}>DM Sans</option><option value="DM Mono, monospace" ${el.fontFamily.includes('DM Mono')?'selected':''}>DM Mono</option><option value="Arial, sans-serif" ${el.fontFamily==='Arial, sans-serif'?'selected':''}>Arial</option></select></div>`;
     h += `<div class="prop-row"><label>Size</label><input type="number" value="${el.fontSize}" oninput="updateProp('fontSize',+this.value)"></div>`;
-    h += `<div class="prop-row"><label>Color</label><input type="color" value="${el.color||'#000000'}" onchange="updateProp('color',this.value)"></div>`;
+    h += `<div class="prop-row"><label>Color</label><input type="color" value="${esc(el.color||'#000000')}" onchange="updateProp('color',this.value)"></div>`;
     h += `<div class="prop-row"><label>Style</label><div style="display:flex;gap:4px;flex:1"><button class="btn ${el.fontWeight==='bold'?'active':''}" onclick="updateProp('fontWeight', state.elements.find(e=>e.id===state.selectedId).fontWeight==='bold'?'normal':'bold')" style="flex:1;padding:4px">B</button><button class="btn ${el.fontStyle==='italic'?'active':''}" onclick="updateProp('fontStyle', state.elements.find(e=>e.id===state.selectedId).fontStyle==='italic'?'normal':'italic')" style="flex:1;padding:4px">I</button><button class="btn ${el.underline?'active':''}" onclick="updateProp('underline', !state.elements.find(e=>e.id===state.selectedId).underline)" style="flex:1;padding:4px">U</button><button class="btn ${el.allCaps?'active':''}" onclick="updateProp('allCaps', !state.elements.find(e=>e.id===state.selectedId).allCaps)" style="flex:1;padding:4px" title="All Caps">AA</button><button class="btn ${el.fit?'active':''}" onclick="updateProp('fit', !state.elements.find(e=>e.id===state.selectedId).fit)" style="flex:1;padding:4px" title="Shrink to fit on one line (good for long names)">Fit</button></div></div>`;
   }
   if(el.type === 'qr') {
@@ -486,8 +517,8 @@ function renderProps() {
     h += `</div>`;
   }
   if(['rect','ellipse','line'].includes(el.type)) {
-     if(el.type !== 'line') h += `<div class="prop-row"><label>Fill</label><input type="color" value="${el.fill && el.fill!=='none' ? el.fill : '#ffffff'}" onchange="updateProp('fill',this.value)"></div>`;
-     h += `<div class="prop-row"><label>Stroke</label><div style="display:flex;gap:4px;flex:1"><input type="color" value="${el.stroke && el.stroke!=='none' ? el.stroke : '#000000'}" onchange="updateProp('stroke',this.value)"><button class="btn ${el.stroke==='none'?'active':''}" onclick="updateProp('stroke', 'none')" style="padding:4px">None</button></div></div>`;
+     if(el.type !== 'line') h += `<div class="prop-row"><label>Fill</label><input type="color" value="${el.fill && el.fill!=='none' ? esc(el.fill) : '#ffffff'}" onchange="updateProp('fill',this.value)"></div>`;
+     h += `<div class="prop-row"><label>Stroke</label><div style="display:flex;gap:4px;flex:1"><input type="color" value="${el.stroke && el.stroke!=='none' ? esc(el.stroke) : '#000000'}" onchange="updateProp('stroke',this.value)"><button class="btn ${el.stroke==='none'?'active':''}" onclick="updateProp('stroke', 'none')" style="padding:4px">None</button></div></div>`;
      h += `<div class="prop-row"><label>Stroke W</label><input type="number" value="${el.strokeW||1}" oninput="updateProp('strokeW',+this.value)"></div>`;
   }
   if(el.type === 'image') {
@@ -522,44 +553,51 @@ function updateStatus() {
 }
 
 let previewRun = 0;
+const PREVIEW_SHEETS = 20; // every badge is a full canvas, so a big event would exhaust memory
 async function renderPreview() {
   const run = ++previewRun;
-  const grid = document.getElementById('preview-grid');
-  const records = state.csvData.length ? state.csvData : [null];
-  // QR codes and images load asynchronously; wait for them so every badge draws complete
-  const allElements = state.duplex ? [...(state.designs.front || []), ...(state.designs.back || [])] : state.elements;
-  if (allElements.some(el => el.type === 'qr' || el.type === 'image')) {
-    document.getElementById('preview-info').textContent = 'Preparing preview…';
-    await Promise.all([preloadImages(allElements), preloadQRImages(records.filter(Boolean), allElements)]);
-    if (run !== previewRun) return; // a newer preview started while we waited
-  }
-  grid.innerHTML = '';
-  const bpp = state.cols * state.rows;
-  let recordsPerPage = state.duplex ? (state.duplexLayout === 'horizontal' ? Math.floor(bpp / 2) : state.cols * Math.floor(state.rows / 2)) : bpp;
-  const pages = Math.ceil(records.length / (recordsPerPage || 1));
-  const scale = 0.6, pW = state.pageW*PX_PER_MM*scale, pH = state.pageH*PX_PER_MM*scale;
-  const bW = state.badgeW*PX_PER_MM*scale, bH = state.badgeH*PX_PER_MM*scale;
-  document.getElementById('preview-info').textContent = `${records.length} records ${state.duplex?'(double-sided)':''} / ${pages} page${pages!==1?'s':''}`;
-  for (let p=0; p<pages; p++) {
-    const pDiv = document.createElement('div'); pDiv.className = 'preview-page'; pDiv.style.width = pW+'px'; pDiv.style.height = pH+'px';
-    for (let i=0; i<bpp; i++) {
-      const globalSlotIdx = p * bpp + i, info = getSlotInfo(globalSlotIdx, records.length);
-      if (!info.valid) continue;
-      const record = records[info.recordIdx], r = Math.floor(i/state.cols), c = i%state.cols;
-      const bDiv = document.createElement('div'); bDiv.className = 'preview-badge'; bDiv.style.width = bW + 'px'; bDiv.style.height = bH + 'px';
-      bDiv.style.left = (state.marginLeft + c*(state.badgeW+state.gap))*PX_PER_MM*scale + 'px';
-      bDiv.style.top = (state.marginTop + r*(state.badgeH+state.gap))*PX_PER_MM*scale + 'px';
-      const bcan = document.createElement('canvas'); bcan.width = state.badgeW*PX_PER_MM; bcan.height = state.badgeH*PX_PER_MM; bcan.style.width = '100%'; bcan.style.height = '100%';
-      const bctx = bcan.getContext('2d'); bctx.fillStyle = state.badgeBg; bctx.fillRect(0,0,bcan.width,bcan.height);
-      const sideElements = state.duplex ? (info.isBack ? state.designs.back : state.designs.front) : state.elements;
-      (sideElements || []).forEach(el => drawElement(el, bctx, record));
-      bDiv.appendChild(bcan); pDiv.appendChild(bDiv);
-      if (state.duplex) {
-         const label = document.createElement('div'); label.style = "position:absolute; bottom:2px; right:4px; font-size:9px; color:rgba(0,0,0,0.3); font-family:sans-serif; pointer-events:none";
-         label.textContent = info.isBack ? 'BACK' : 'FRONT'; bDiv.appendChild(label);
+  const grid = document.getElementById('preview-grid'), info = document.getElementById('preview-info');
+  info.textContent = 'Preparing preview…';
+  try {
+    const groups = (await badgeGroups({ preview: true })).filter(g => g.design);
+    const pages = groups.reduce((n, g) => n + sheetCount(g.design, g.records.length), 0);
+    const count = groups.reduce((n, g) => n + g.records.length, 0);
+    const scale = 0.6 * PX_PER_MM, sheets = [];
+    for (const { design: d, records } of groups) {
+      const n = Math.min(sheetCount(d, records.length), PREVIEW_SHEETS - sheets.length);
+      if (n <= 0) break;
+      // Images and fonts load asynchronously; wait for them so every badge draws complete
+      await prepareBadgeRender(d);
+      if (run !== previewRun) return; // a newer preview started while we waited
+      for (let p = 0; p < n; p++) {
+        const sheet = document.createElement('div');
+        sheet.className = 'preview-page';
+        sheet.style.width = d.pageW * scale + 'px'; sheet.style.height = d.pageH * scale + 'px';
+        for (const { slot, recordIdx, side } of sheetSlots(d, p, records.length)) {
+          const { x, y } = slotPosition(d, slot);
+          const badge = document.createElement('div');
+          badge.className = 'preview-badge';
+          badge.style.cssText = `left:${x * scale}px;top:${y * scale}px;width:${d.badgeW * scale}px;height:${d.badgeH * scale}px`;
+          const c = renderBadgeCanvas(d, records[recordIdx], side, 96);
+          c.style.width = '100%'; c.style.height = '100%';
+          badge.appendChild(c);
+          if (d.duplex) {
+            const label = document.createElement('div');
+            label.style.cssText = 'position:absolute;bottom:2px;right:4px;font-size:9px;color:rgba(0,0,0,0.3);font-family:sans-serif;pointer-events:none';
+            label.textContent = side.toUpperCase();
+            badge.appendChild(label);
+          }
+          sheet.appendChild(badge);
+        }
+        sheets.push(sheet);
       }
     }
-    grid.appendChild(pDiv);
+    grid.replaceChildren(...sheets);
+    info.textContent = `${count} record${count === 1 ? '' : 's'} / ${pages} page${pages === 1 ? '' : 's'}` +
+      (pages > sheets.length ? ` (showing the first ${sheets.length})` : '');
+  } catch (e) {
+    console.error(e);
+    info.textContent = 'Could not prepare the preview: ' + e.message;
   }
 }
 
@@ -595,22 +633,45 @@ function alignElement(dir) { const el = state.elements.find(e=>e.id===state.sele
 function saveToLocal() {
   state.designs[state.currentSide] = [...state.elements];
   if (window.onDesignChanged) window.onDesignChanged();
-  localStorage.setItem('badgecraft_design', JSON.stringify({...state, csvData:[], csvHeaders:[]}));
+  // Storage may be full (large images) or blocked. This copy is only a convenience.
+  try { localStorage.setItem('badgecraft_design', currentDesignJSON()); } catch { /* carry on */ }
 }
+
+const ELEMENT_TYPES = ['text', 'rect', 'ellipse', 'line', 'qr', 'image'];
+// Designs come from colleagues and from files, so check them before they reach the page
+function cleanElements(list) {
+  return (Array.isArray(list) ? list : []).filter(el => el && ELEMENT_TYPES.includes(el.type)).map((el, i) => {
+    const c = { ...el, id: Number.isFinite(+el.id) && +el.id ? +el.id : Date.now() + i };
+    for (const k of ['x', 'y', 'w', 'h', 'rotation', 'fontSize', 'strokeW', 'rx']) {
+      if (c[k] !== undefined) c[k] = Number.isFinite(+c[k]) ? +c[k] : 0;
+    }
+    for (const k of ['fill', 'stroke', 'color']) {
+      if (c[k] !== undefined && !/^(#[0-9a-f]{3,8}|rgba?\([\d\s.,%]+\)|[a-z]{1,30})$/i.test(c[k])) delete c[k];
+    }
+    if (c.type === 'text') { c.text = String(c.text ?? ''); c.fontFamily = String(c.fontFamily || 'DM Sans, sans-serif'); }
+    if (c.src !== undefined) c.src = String(c.src ?? '');
+    return c;
+  });
+}
+function cleanSides(d) {
+  const sides = d.designs && (d.designs.front || d.designs.back) ? d.designs : { front: d.elements, back: [] };
+  return { front: cleanElements(sides.front), back: cleanElements(sides.back) };
+}
+
 function loadFromLocal() {
-  const saved = localStorage.getItem('badgecraft_design');
+  let saved = null;
+  try { saved = localStorage.getItem('badgecraft_design'); } catch { /* storage blocked */ }
   if (saved) {
     try {
       const d = JSON.parse(saved);
-      if (d.elements && (!d.designs || !d.designs.front)) { d.designs = { front: d.elements, back: [] }; }
-      Object.assign(state, d);
-      state.elements = [...(state.designs[state.currentSide || 'front'] || [])];
+      Object.assign(state, d, { designs: cleanSides(d), currentSide: d.currentSide === 'back' ? 'back' : 'front' });
+      state.elements = [...state.designs[state.currentSide]];
       updateUIFromState(); updateDuplexUI();
     } catch(e){ console.error("Load failed", e); }
   }
 }
 function updateUIFromState() {
-  const fields = {'page-w':'pageW','page-h':'pageH','cols':'cols','rows':'rows','margin-t':'marginTop','margin-r':'marginRight','margin-b':'marginBottom','margin-l':'marginLeft','gap':'gap','badge-w':'badgeW','badge-h':'badgeH','badge-bg':'badgeBg','snap-grid':'snap','size-mode':'sizeMode','duplex-mode':'duplex'};
+  const fields = {'page-w':'pageW','page-h':'pageH','cols':'cols','rows':'rows','margin-t':'marginTop','margin-r':'marginRight','margin-b':'marginBottom','margin-l':'marginLeft','gap':'gap','badge-w':'badgeW','badge-h':'badgeH','badge-bg':'badgeBg','snap-grid':'snap','size-mode':'sizeMode','duplex-mode':'duplex','duplex-layout':'duplexLayout'};
   for(let id in fields) { const el=document.getElementById(id); if(el) { if(el.type==='checkbox') el.checked=state[fields[id]]; else el.value=state[fields[id]]; } }
   // Reset page preset to custom since we can't reverse-lookup presets
   const presetEl = document.getElementById('page-preset'); if (presetEl) presetEl.value = 'custom';
@@ -622,14 +683,15 @@ function exportDesign() {
   downloadJSON(d, 'design.json'); 
 }
 function exportLayout() {
-  const l = { version:1, pageW: state.pageW, pageH: state.pageH, cols: state.cols, rows: state.rows, marginTop: state.marginTop, marginRight: state.marginRight, marginBottom: state.marginBottom, marginLeft: state.marginLeft, gap: state.gap };
+  const l = { version:1, pageW: state.pageW, pageH: state.pageH, cols: state.cols, rows: state.rows, marginTop: state.marginTop, marginRight: state.marginRight, marginBottom: state.marginBottom, marginLeft: state.marginLeft, gap: state.gap, duplexLayout: state.duplexLayout };
   downloadJSON(l, 'layout.json');
 }
 function exportFull() { 
   state.designs[state.currentSide] = [...state.elements];
   // Build a clean export object with exact values to avoid floating-point drift
+  // (a design only: the attendees' details must never end up in this file)
   const exportState = {
-    ...state,
+    ...JSON.parse(currentDesignJSON()),
     marginTop: +document.getElementById('margin-t').value,
     marginRight: +document.getElementById('margin-r').value,
     marginBottom: +document.getElementById('margin-b').value,
@@ -650,25 +712,28 @@ function downloadJSON(obj, name) {
 function importDesign(e, type) {
   const file = e.target.files[0]; if (!file) return;
   const reader = new FileReader();
+  e.target.value = ''; // so choosing the same file again works
   reader.onload = (ev) => {
     try {
       const d = JSON.parse(ev.target.result);
+      if (!d || typeof d !== 'object') throw new Error('not a design');
       if (type === 'design') {
-        if (d.designs) state.designs = d.designs; else if (d.elements) state.designs = { front: d.elements, back: [] };
+        if (!d.designs && !d.elements) throw new Error('no design in this file');
+        state.designs = cleanSides(d);
         state.badgeW = d.badgeW || 86; state.badgeH = d.badgeH || 54; state.badgeBg = d.badgeBg || '#ffffff'; state.sizeMode = d.sizeMode || 'auto';
         state.duplex = !!d.duplex; state.elements = [...(state.designs[state.currentSide] || [])];
       } else if (type === 'layout') {
         state.pageW = d.pageW || 210; state.pageH = d.pageH || 297; state.cols = d.cols || 2; state.rows = d.rows || 4;
         state.marginTop = d.marginTop ?? 10; state.marginRight = d.marginRight ?? 10; state.marginBottom = d.marginBottom ?? 10; state.marginLeft = d.marginLeft ?? 10; state.gap = d.gap ?? 5;
+        state.duplexLayout = d.duplexLayout === 'vertical' ? 'vertical' : 'horizontal';
       } else {
         // Full import — preserve all state fields exactly as exported
         const csvData = state.csvData, csvHeaders = state.csvHeaders; // keep live CSV
-        Object.assign(state, d);
-        state.csvData = csvData; state.csvHeaders = csvHeaders;
-        if (!state.designs) state.designs = { front: state.elements || [], back: [] };
-        state.elements = [...(state.designs[state.currentSide || 'front'] || [])];
-        state.currentSide = state.currentSide || 'front';
+        Object.assign(state, d, { designs: cleanSides(d), csvData, csvHeaders, currentRecord: 0, zoom: 1 });
+        state.currentSide = d.currentSide === 'back' ? 'back' : 'front';
+        state.elements = [...state.designs[state.currentSide]];
       }
+      state.selectedId = null;
       updateUIFromState(); updateDuplexUI();
       // Defer updatePage so the canvas area has real dimensions in the DOM
       requestAnimationFrame(() => { updatePage(); renderLayers(); redraw(); renderProps(); });
@@ -727,12 +792,12 @@ function nextRecord() { const n = state.csvData.length; if (!n) return; state.cu
 // A design here is the parsed JSON saved by the designer (the `state` shape).
 function normalizeDesign(d) {
   d = d || {};
-  const sides = d.designs && (d.designs.front || d.designs.back) ? d.designs : { front: d.elements || [], back: [] };
+  const sides = cleanSides(d);
   const num = (v, def) => (v === undefined || v === null || v === '' || isNaN(+v)) ? def : +v;
   return {
     badgeW: num(d.badgeW, 86), badgeH: num(d.badgeH, 54), badgeBg: d.badgeBg || '#ffffff',
-    duplex: !!d.duplex, front: sides.front || [], back: sides.back || [],
-    pageW: num(d.pageW, 210), pageH: num(d.pageH, 297), cols: num(d.cols, 2), rows: num(d.rows, 4),
+    duplex: !!d.duplex, duplexLayout: d.duplexLayout === 'vertical' ? 'vertical' : 'horizontal', front: sides.front, back: sides.back,
+    pageW: num(d.pageW, 210), pageH: num(d.pageH, 297), cols: Math.max(1, Math.floor(num(d.cols, 2))), rows: Math.max(1, Math.floor(num(d.rows, 4))),
     marginTop: num(d.marginTop, 10), marginLeft: num(d.marginLeft, 10), gap: num(d.gap, 5),
   };
 }
@@ -746,9 +811,9 @@ function preloadImages(elements) {
   return Promise.all(elements.filter(el => el.type === 'image' && el.src).map(el => loadImageToCache(el.src)));
 }
 
-async function prepareBadgeRender(design, records) {
+async function prepareBadgeRender(design) {
   const els = [...design.front, ...(design.duplex ? design.back : [])];
-  await Promise.all([preloadImages(els), preloadQRImages(records, els), document.fonts ? document.fonts.ready : null]);
+  await Promise.all([preloadImages(els), document.fonts ? document.fonts.ready : null]);
 }
 
 function renderBadgeCanvas(design, record, side = 'front', dpi = 300) {
@@ -757,8 +822,9 @@ function renderBadgeCanvas(design, record, side = 'front', dpi = 300) {
   const c = document.createElement('canvas');
   c.width = Math.round(w * scale); c.height = Math.round(h * scale);
   const cx = c.getContext('2d');
+  // Before scaling, so rounding can't leave a half-filled line of pixels along the edge
+  cx.fillStyle = design.badgeBg; cx.fillRect(0, 0, c.width, c.height);
   cx.scale(scale, scale);
-  cx.fillStyle = design.badgeBg; cx.fillRect(0, 0, w, h);
   (side === 'back' ? design.back : design.front).forEach(el => drawElement(el, cx, record));
   return c;
 }
@@ -782,248 +848,126 @@ function getExportRange() {
   return { from: from - 1, to: Math.max(from, to) - 1 };
 }
 
-function updatePrintSummary() {
+let summaryRun = 0;
+async function updatePrintSummary() {
+  const run = ++summaryRun;
   const { from, to } = getExportRange();
-  const count = state.csvData.length ? to - from + 1 : 0, bpp = state.cols * state.rows;
+  let groups = [];
+  try { groups = state.csvData.length ? await badgeGroups({ from, to }) : []; } catch (e) { console.error(e); }
+  if (run !== summaryRun) return;
+  const ready = groups.length && groups.every(g => g.design);
+  if (!ready) groups = groups.filter(g => g.design);
   const useZip = document.getElementById('zip-download').checked;
-  const recordsPerPage = state.duplex ? (state.duplexLayout === 'horizontal' ? Math.floor(bpp / 2) : state.cols * Math.floor(state.rows / 2)) : bpp;
-  const pages = Math.ceil(count / (recordsPerPage || 1));
+  const count = groups.reduce((n, g) => n + g.records.length, 0);
+  const pages = groups.reduce((n, g) => n + sheetCount(g.design, g.records.length), 0);
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  const each = f => [...new Set(groups.map(f))].join(' / ') || '–';
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  set('ps-design', each(g => g.name));
   set('ps-records', `${count} of ${state.csvData.length}`);
   set('ps-mode', printMode === 'combined' ? 'Combined PDF' : (printMode === 'page' ? 'One PDF per page' : 'One PDF per attendee'));
-  set('ps-bpp', recordsPerPage + (state.duplex ? ' (double-sided)' : ''));
-  set('ps-page', `${state.pageW}×${state.pageH} mm`);
-  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  set('ps-bpp', each(g => badgesPerSheet(g.design) + (g.design.duplex ? ' (double-sided)' : '')));
+  set('ps-page', each(g => `${g.design.pageW}×${g.design.pageH} mm`));
   const files = printMode === 'combined' ? `1 PDF (${plural(pages, 'page')})` : `${useZip ? '1 ZIP of ' : ''}${plural(printMode === 'page' ? pages : count, 'PDF')}`;
   set('ps-files', files);
   set('filename-extension-label', printMode !== 'combined' && useZip ? '.zip' : '.pdf');
+  if (exporting) return;
   const btn = document.getElementById('export-btn');
-  btn.textContent = count ? `Export ${files}` : 'No attendees to export';
-  btn.disabled = !count;
+  btn.textContent = ready ? `Export ${files}` : (state.csvData.length ? 'No badge design yet' : 'No attendees to export');
+  btn.disabled = !ready;
 }
 
-function buildFilename(record, idx) {
-  return recordName(record) || `badge_${idx + 1}`;
+function safeFilename(s) { return s.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\.+/, '').trim(); }
+
+function saveBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
 
+let exporting = false;
 async function startPrintExport() {
+  if (exporting) return;
   if (!state.csvData.length) { showAlert('Nothing to export', 'This event has no attendees yet.'); return; }
-  state.designs[state.currentSide] = [...state.elements];
+  const { from, to } = getExportRange();
+  const mode = printMode;
+  const useZip = mode !== 'combined' && document.getElementById('zip-download').checked;
+  const typedName = safeFilename(document.getElementById('combined-filename-input').value);
+  const wrap = document.getElementById('batch-progress-wrap'), cancelBtn = document.getElementById('cancel-btn'), exportBtn = document.getElementById('export-btn');
+  const progress = (done, total, label) => {
+    document.getElementById('batch-progress-fill').style.width = Math.round(done / total * 100) + '%';
+    document.getElementById('batch-progress-label').textContent = label;
+  };
+  exporting = true; exportCancelled = false;
+  wrap.style.display = 'block'; cancelBtn.style.display = ''; exportBtn.disabled = true;
+  progress(0, 1, 'Preparing…');
   try {
-    if (printMode === 'combined') await exportCombinedPDF();
-    else if (printMode === 'page') await exportPagePDFs();
-    else await exportIndividualPDFs();
+    const groups = await badgeGroups({ from, to });
+    if (groups.some(g => !g.design)) throw new Error('Create a badge design for this event first.');
+    const zip = useZip ? new JSZip() : null;
+    const usedNames = new Set();
+    let pdf = null, pageNo = 0, done = 0;
+    const total = groups.reduce((n, g) => n + g.records.length * (g.design.duplex ? 2 : 1), 0);
+
+    const addPage = d => {
+      const size = [d.pageW, d.pageH], orientation = d.pageH >= d.pageW ? 'portrait' : 'landscape';
+      if (pdf) pdf.addPage(size, orientation);
+      else pdf = new window.jspdf.jsPDF({ unit: 'mm', format: size, orientation });
+    };
+    const finish = name => {
+      // Two people can share a name; neither file may replace the other
+      let file = name;
+      for (let n = 2; usedNames.has(file.toLowerCase()); n++) file = `${name} (${n})`;
+      usedNames.add(file.toLowerCase());
+      if (zip) zip.file(file + '.pdf', pdf.output('arraybuffer')); else pdf.save(file + '.pdf');
+      pdf = null;
+    };
+    const drawSheet = async (d, sheet, records) => {
+      addPage(d);
+      for (const { slot, recordIdx, side } of sheetSlots(d, sheet, records.length)) {
+        const { x, y } = slotPosition(d, slot);
+        // The same drawing the desk prints, so fonts, rotation and accented names all match
+        const jpeg = renderBadgeCanvas(d, records[recordIdx], side).toDataURL('image/jpeg', 0.95);
+        pdf.addImage(jpeg, 'JPEG', x, y, d.badgeW, d.badgeH);
+        progress(++done, total, `${done} / ${total}`);
+        await new Promise(r => setTimeout(r, 0)); // keeps the page responsive and lets Cancel register
+        if (exportCancelled) return;
+      }
+    };
+
+    for (const { design: d, records } of groups) {
+      await prepareBadgeRender(d);
+      if (mode === 'individual') {
+        for (let i = 0; i < records.length && !exportCancelled; i++) {
+          for (let s = 0; s < sheetCount(d, 1) && !exportCancelled; s++) await drawSheet(d, s, [records[i]]);
+          if (!exportCancelled) finish(safeFilename(recordName(records[i])) || 'badge');
+        }
+      } else {
+        for (let s = 0; s < sheetCount(d, records.length) && !exportCancelled; s++) {
+          await drawSheet(d, s, records);
+          if (mode === 'page' && !exportCancelled) finish(`${typedName || 'page'}_${++pageNo}`);
+        }
+      }
+      if (exportCancelled) return;
+    }
+    if (mode === 'combined') finish(typedName || 'badges');
+    if (zip) {
+      const blob = await zip.generateAsync({ type: 'blob' }, m => progress(m.percent, 100, `Compressing… ${m.percent.toFixed(0)}%`));
+      if (!exportCancelled) saveBlob(blob, `${typedName || 'badges'}-${mode === 'page' ? 'pages' : 'individual'}.zip`);
+    }
   } catch (e) {
     console.error(e);
     showAlert('Export failed', e.message);
-    document.getElementById('batch-progress-wrap').style.display = 'none';
-    document.getElementById('cancel-btn').style.display = 'none';
-    document.getElementById('export-btn').disabled = false;
+  } finally {
+    exporting = false;
+    wrap.style.display = 'none'; cancelBtn.style.display = 'none'; exportBtn.disabled = false;
+    updatePrintSummary();
   }
 }
 
 function cancelExport() { exportCancelled = true; }
-
-async function exportPagePDFs() {
-  const { jsPDF } = window.jspdf;
-  const allRecords = state.csvData.length ? state.csvData : [null];
-  const { from, to } = getExportRange();
-  const records = allRecords.slice(from, to + 1);
-  const bpp = state.cols * state.rows;
-  let recordsPerPage = state.duplex ? (state.duplexLayout === 'horizontal' ? Math.floor(bpp / 2) : state.cols * Math.floor(state.rows / 2)) : bpp;
-  const pages = Math.ceil(records.length / (recordsPerPage || 1));
-  const useZip = document.getElementById('zip-download')?.checked;
-  const wrap = document.getElementById('batch-progress-wrap'), fill = document.getElementById('batch-progress-fill'), label = document.getElementById('batch-progress-label'), cancelBtn = document.getElementById('cancel-btn'), exportBtn = document.getElementById('export-btn');
-  exportCancelled = false; wrap.style.display = 'block'; cancelBtn.style.display = ''; exportBtn.disabled = true; fill.style.width = '0%';
-
-  // Pre-generate all QR images
-  const allElements = state.duplex ? [...state.designs.front, ...state.designs.back] : state.elements;
-  await preloadImages(allElements);
-  const hasQR = allElements.some(el => el.type === 'qr');
-  if (hasQR) {
-    label.textContent = 'Pre-generating QR codes…';
-    await preloadQRImages(records, allElements);
-    if (exportCancelled) { wrap.style.display = 'none'; cancelBtn.style.display = 'none'; exportBtn.disabled = false; return; }
-  }
-
-  const zip = useZip ? new JSZip() : null;
-  const baseName = document.getElementById('combined-filename-input')?.value.trim() || 'page';
-
-  for (let p = 0; p < pages; p++) {
-    if (exportCancelled) break;
-
-    const pdf = new jsPDF({ unit: 'mm', format: [state.pageW, state.pageH], orientation: state.pageH > state.pageW ? 'portrait' : 'landscape' });
-    for (let i = 0; i < bpp; i++) {
-      const globalSlotIdx = p * bpp + i, info = getSlotInfo(globalSlotIdx, records.length);
-      if (!info.valid) continue;
-      const record = records[info.recordIdx], col = i % state.cols, row = Math.floor(i / state.cols);
-      const bX = state.marginLeft + col * (state.badgeW + state.gap), bY = state.marginTop + row * (state.badgeH + state.gap);
-      const elements = state.duplex ? (info.isBack ? state.designs.back : state.designs.front) : state.elements;
-      renderBadgeToPDF(pdf, record, bX, bY, elements);
-    }
-
-    const filename = `${baseName}_${p + 1}.pdf`;
-    if (useZip) {
-      zip.file(filename, pdf.output('arraybuffer'));
-    } else {
-      pdf.save(filename);
-    }
-
-    const pct = Math.round((p + 1) / pages * 100);
-    fill.style.width = pct + '%';
-    label.textContent = `Page ${p + 1} / ${pages}`;
-    await new Promise(r => setTimeout(r, 0));
-  }
-
-  if (!exportCancelled && useZip) {
-    label.textContent = 'Compressing…';
-    const zipFilename = (document.getElementById('combined-filename-input')?.value.trim() || 'badges') + '-pages.zip';
-    const blob = await zip.generateAsync({ type: 'blob' }, meta => {
-      fill.style.width = meta.percent.toFixed(0) + '%';
-      label.textContent = `Compressing… ${meta.percent.toFixed(0)}%`;
-    });
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = zipFilename; a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-  }
-
-  wrap.style.display = 'none'; cancelBtn.style.display = 'none'; exportBtn.disabled = false;
-}
-
-async function exportCombinedPDF() {
-  const { jsPDF } = window.jspdf;
-  const allRecords = state.csvData.length ? state.csvData : [null];
-  const { from, to } = getExportRange();
-  const records = allRecords.slice(from, to + 1);
-  const bpp = state.cols * state.rows;
-  let recordsPerPage = state.duplex ? (state.duplexLayout === 'horizontal' ? Math.floor(bpp / 2) : state.cols * Math.floor(state.rows / 2)) : bpp;
-  const pages = Math.ceil(records.length / (recordsPerPage || 1));
-  const wrap = document.getElementById('batch-progress-wrap'), fill = document.getElementById('batch-progress-fill'), label = document.getElementById('batch-progress-label'), cancelBtn = document.getElementById('cancel-btn'), exportBtn = document.getElementById('export-btn');
-  exportCancelled = false; wrap.style.display = 'block'; cancelBtn.style.display = ''; exportBtn.disabled = true; fill.style.width = '0%';
-
-  // Pre-generate all QR images
-  const allElements = state.duplex ? [...state.designs.front, ...state.designs.back] : state.elements;
-  await preloadImages(allElements);
-  const hasQR = allElements.some(el => el.type === 'qr');
-  if (hasQR) {
-    label.textContent = 'Pre-generating QR codes…';
-    await preloadQRImages(records, allElements);
-    if (exportCancelled) { wrap.style.display = 'none'; cancelBtn.style.display = 'none'; exportBtn.disabled = false; return; }
-  }
-
-  const pdf = new jsPDF({ unit: 'mm', format: [state.pageW, state.pageH], orientation: state.pageH > state.pageW ? 'portrait' : 'landscape' });
-  for (let p = 0; p < pages; p++) {
-    if (exportCancelled) break;
-    if (p > 0) pdf.addPage([state.pageW, state.pageH]);
-    for (let i = 0; i < bpp; i++) {
-      const globalSlotIdx = p * bpp + i, info = getSlotInfo(globalSlotIdx, records.length);
-      if (!info.valid) continue;
-      const record = records[info.recordIdx], col = i % state.cols, row = Math.floor(i / state.cols);
-      const bX = state.marginLeft + col * (state.badgeW + state.gap), bY = state.marginTop + row * (state.badgeH + state.gap);
-      const elements = state.duplex ? (info.isBack ? state.designs.back : state.designs.front) : state.elements;
-      renderBadgeToPDF(pdf, record, bX, bY, elements);
-    }
-    const pct = Math.round((p + 1) / pages * 100); fill.style.width = pct + '%'; label.textContent = `Page ${p + 1} / ${pages}`;
-    await new Promise(r => setTimeout(r, 0));
-  }
-  if (!exportCancelled) { const filename = (document.getElementById('combined-filename-input').value.trim() || 'badges') + '.pdf'; pdf.save(filename); }
-  wrap.style.display = 'none'; cancelBtn.style.display = 'none'; exportBtn.disabled = false;
-}
-
-async function exportIndividualPDFs() {
-  const { jsPDF } = window.jspdf;
-  const allRecords = state.csvData.length ? state.csvData : [null];
-  const { from, to } = getExportRange();
-  const records = allRecords.slice(from, to + 1);
-  const useZip = document.getElementById('zip-download')?.checked;
-  const wrap = document.getElementById('batch-progress-wrap'), fill = document.getElementById('batch-progress-fill'), label = document.getElementById('batch-progress-label'), cancelBtn = document.getElementById('cancel-btn'), exportBtn = document.getElementById('export-btn');
-  exportCancelled = false; wrap.style.display = 'block'; cancelBtn.style.display = ''; exportBtn.disabled = true; fill.style.width = '0%';
-
-  // Pre-generate all QR images so they are cached and ready before PDF rendering
-  const allElements = state.duplex ? [...state.designs.front, ...state.designs.back] : state.elements;
-  await preloadImages(allElements);
-  const hasQR = allElements.some(el => el.type === 'qr');
-  if (hasQR) {
-    label.textContent = 'Pre-generating QR codes…';
-    await preloadQRImages(records, allElements);
-    if (exportCancelled) { wrap.style.display = 'none'; cancelBtn.style.display = 'none'; exportBtn.disabled = false; return; }
-  }
-
-  const zip = useZip ? new JSZip() : null;
-
-  for (let i = 0; i < records.length; i++) {
-    if (exportCancelled) break;
-
-    const record = records[i], globalIdx = from + i;
-    const pdf = new jsPDF({ unit: 'mm', format: [state.pageW, state.pageH], orientation: state.pageH > state.pageW ? 'portrait' : 'landscape' });
-    if (state.duplex) {
-      renderBadgeToPDF(pdf, record, state.marginLeft, state.marginTop, state.designs.front);
-      const nextX = state.marginLeft + (state.badgeW + state.gap);
-      if (nextX + state.badgeW <= state.pageW - state.marginRight) { renderBadgeToPDF(pdf, record, nextX, state.marginTop, state.designs.back); }
-      else { renderBadgeToPDF(pdf, record, state.marginLeft, state.marginTop + state.badgeH + state.gap, state.designs.back); }
-    } else { renderBadgeToPDF(pdf, record, state.marginLeft, state.marginTop, state.elements); }
-
-    const filename = (buildFilename(record, globalIdx) || `badge_${globalIdx + 1}`).replace(/[\\/:*?"<>|]/g, '_') + '.pdf';
-
-    if (useZip) {
-      zip.file(filename, pdf.output('arraybuffer'));
-    } else {
-      pdf.save(filename);
-    }
-
-    const pct = Math.round((i + 1) / records.length * 100);
-    fill.style.width = pct + '%';
-    label.textContent = `${i + 1} / ${records.length}`;
-
-    // Yield every badge to keep UI responsive and allow cancel to register
-    await new Promise(r => setTimeout(r, 0));
-  }
-
-  if (!exportCancelled && useZip) {
-    label.textContent = 'Compressing…';
-    const zipFilename = (document.getElementById('combined-filename-input')?.value.trim() || 'badges') + '-individual.zip';
-    const blob = await zip.generateAsync({ type: 'blob' }, meta => {
-      fill.style.width = meta.percent.toFixed(0) + '%';
-      label.textContent = `Compressing… ${meta.percent.toFixed(0)}%`;
-    });
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = zipFilename; a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-  }
-
-  wrap.style.display = 'none'; cancelBtn.style.display = 'none'; exportBtn.disabled = false;
-}
-
-function renderBadgeToPDF(pdf, record, bX, bY, elements) {
-  pdf.setFillColor(state.badgeBg); pdf.rect(bX, bY, state.badgeW, state.badgeH, 'F');
-  for (const el of elements) {
-    const x = bX + (el.x / PX_PER_MM), y = bY + (el.y / PX_PER_MM), w = el.w / PX_PER_MM, h = el.h / PX_PER_MM;
-    if (el.type === 'rect') {
-      pdf.setDrawColor(el.stroke === 'none' ? state.badgeBg : el.stroke); pdf.setFillColor(el.fill === 'none' ? state.badgeBg : el.fill);
-      const style = (el.fill !== 'none' && el.stroke !== 'none') ? 'FD' : (el.fill !== 'none' ? 'F' : 'D');
-      if (el.rx) pdf.roundedRect(x, y, w, h, el.rx / PX_PER_MM, el.rx / PX_PER_MM, style); else pdf.rect(x, y, w, h, style);
-    } else if (el.type === 'ellipse') { pdf.setFillColor(el.fill === 'none' ? state.badgeBg : el.fill); pdf.ellipse(x + w/2, y + h/2, w/2, h/2, el.fill !== 'none' ? 'F' : 'D');
-    } else if (el.type === 'line') { pdf.setDrawColor(el.stroke || '#000000'); pdf.setLineWidth((el.strokeW || 1) / PX_PER_MM); pdf.line(x, y + h/2, x + w, y + h/2);
-    } else if (el.type === 'text') {
-      let t = fillVars(el.text, record);
-      if (el.allCaps) t = t.toUpperCase(); if (!t) continue;
-      const _mctx2 = document.createElement('canvas').getContext('2d');
-      const fs = fittedFontSize(el, t, _mctx2);
-      const fontSizePt = fs * 0.75; pdf.setFontSize(fontSizePt); pdf.setTextColor(el.color || '#000000');
-      let fontStyle = el.fontWeight === 'bold' ? (el.fontStyle === 'italic' ? 'bolditalic' : 'bold') : (el.fontStyle === 'italic' ? 'italic' : 'normal');
-      pdf.setFont((el.fontFamily || '').includes('Serif') ? 'times' : 'helvetica', fontStyle);
-      const lines = el.fit ? [t] : wrapTextToLines(t, el.w, s => _mctx2.measureText(s).width); pdf.text(lines, x + (el.align === 'center' ? w/2 : (el.align === 'right' ? w : 0)), y, { align: el.align, baseline: 'top', lineHeightFactor: 1.2 });
-      if (el.underline) { pdf.setLineWidth(0.2); pdf.line(x, y + (lines.length * fontSizePt * 0.4), x + w, y + (lines.length * fontSizePt * 0.4)); }
-    } else if (el.type === 'qr') {
-      let fData = el.qrData || '';
-      if (el.mappings && record) {
-        fData = getVCardData(record, el.mappings);
-      } else if (fData.includes('{{') && record) fData = fillVars(fData, record);
-      if (fData) {
-        const q = qrCache[`qr_${fData}`];
-        if (q && q.complete && q.naturalWidth > 0) pdf.addImage(q, 'PNG', x, y, w, h);
-      }
-    } else if (el.type === 'image' && el.src) { const img = imageCache[el.src]; if (img && !img._tainted) pdf.addImage(img, 'PNG', x, y, w, h); }
-  }
-}
 
 /* ── Mobile Support ── */
 const isMobile = () => window.innerWidth <= 900;

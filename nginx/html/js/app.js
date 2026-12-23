@@ -52,7 +52,7 @@ async function bcFetch(path, options = {}) {
       throw new Error('Your session has expired — please sign in again');
     }
     const detail = Array.isArray(err.detail) ? err.detail.map(d => d.msg).join(', ') : err.detail;
-    throw new Error(detail || `Request failed (${res.status})`);
+    throw Object.assign(new Error(detail || `Request failed (${res.status})`), { status: res.status });
   }
   return res.json();
 }
@@ -64,6 +64,14 @@ function downloadUrl(path) {
   a.click();
 }
 
+// For this tab only, until it closes. Like storeGet, it copes with browsers that block storage.
+function tabFlag(key, value) {
+  try {
+    if (value === undefined) return sessionStorage.getItem(key);
+    value === null ? sessionStorage.removeItem(key) : sessionStorage.setItem(key, value);
+  } catch { }
+  return null;
+}
 function storeGet(key) { try { return localStorage.getItem(key); } catch { return null; } }
 function storeSet(key, value) { try { value === null ? localStorage.removeItem(key) : localStorage.setItem(key, value); } catch { } }
 
@@ -71,12 +79,16 @@ function storeSet(key, value) { try { value === null ? localStorage.removeItem(k
 
 async function bcInit() {
   const params = new URLSearchParams(window.location.search);
-  const urlToken = params.get('token');
+  // Google sign-in returns here with a token. Only take one this tab asked for, so nobody
+  // can hand you a link that quietly signs you in to their account.
+  const urlToken = new URLSearchParams(window.location.hash.slice(1)).get('token');
   const inviteCode = params.get('invite');
-  if (urlToken) storeSet('bc_token', urlToken);
+  if (urlToken && tabFlag('bc_google')) storeSet('bc_token', urlToken);
+  tabFlag('bc_google', null);
   if (inviteCode) storeSet('bc_pending_invite', inviteCode);
   if (urlToken || inviteCode || params.get('error')) window.history.replaceState({}, '', '/');
-  if (params.get('error')) showToast('Google sign-in failed — please try again', 'error');
+  if (params.get('error')) showToast(params.get('error') === 'google_password_account'
+    ? 'That email already has a password. Sign in with the password instead' : 'Google sign-in failed — please try again', 'error');
 
   BC.token = storeGet('bc_token');
   const pendingInvite = storeGet('bc_pending_invite');
@@ -89,10 +101,20 @@ async function bcInit() {
     BC.activeOrgId = BC.orgs.find(o => o.id === savedOrg) ? savedOrg : (BC.orgs[0]?.id || null);
     onAuthSuccess();
   } catch (e) {
+    if (e.status !== 401) return waitForServer();
     storeSet('bc_token', null);
     BC.token = null;
     showAuthOverlay();
   }
+}
+
+// The server is restarting or the network dropped: stay signed in and try again
+let retryTimer = null;
+function waitForServer() {
+  $('login-error').textContent = 'Can’t reach the server. Trying again…';
+  $('login-error').style.display = 'block';
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(async () => { await bcInit(); if (BC.user) $('login-error').style.display = 'none'; }, 3000);
 }
 
 async function loadMe() {
@@ -101,7 +123,12 @@ async function loadMe() {
   BC.orgs = me.organisations || [];
 }
 
-function showAuthOverlay() { $('auth-overlay').classList.remove('hidden'); setTimeout(() => $('login-email').focus(), 50); }
+function showAuthOverlay() {
+  $('auth-overlay').classList.remove('hidden');
+  setTimeout(() => $('login-email').focus(), 50);
+  // Only offer Google where the server has it set up
+  bcFetch('/auth/config').then(c => document.querySelectorAll('.google-only').forEach(el => { el.hidden = !c.google; })).catch(() => { });
+}
 function hideAuthOverlay() { $('auth-overlay').classList.add('hidden'); }
 
 function authSwitchTab(tab) {
@@ -113,13 +140,12 @@ function authSwitchTab(tab) {
 
 async function showInviteBanner(code) {
   try {
-    const res = await fetch(API + '/invites/' + encodeURIComponent(code));
-    if (!res.ok) throw new Error();
-    const inv = await res.json();
+    const inv = await bcFetch('/invites/' + encodeURIComponent(code));
     $('auth-invite-text').textContent = `You've been invited to join "${inv.org_name}" as ${inv.role}. Sign in or create an account to accept.`;
     $('auth-invite-banner').classList.add('show');
-  } catch {
-    storeSet('bc_pending_invite', null);
+  } catch (e) {
+    // Only when the server says it's no good, not because it couldn't be reached
+    if ([404, 410].includes(e.status)) storeSet('bc_pending_invite', null);
   }
 }
 
@@ -133,6 +159,7 @@ async function authSubmit(kind) {
   errEl.style.display = 'none';
   if (Object.values(body).some(v => !v)) { errEl.textContent = 'Please fill in all fields'; errEl.style.display = 'block'; return; }
   const label = btn.textContent;
+  clearTimeout(retryTimer);
   btn.disabled = true;
   btn.textContent = isLogin ? 'Signing in…' : 'Creating account…';
   try {
@@ -156,6 +183,7 @@ function authRegister() { return authSubmit('register'); }
 async function authGoogle() {
   try {
     const res = await bcFetch('/auth/google');
+    tabFlag('bc_google', '1');
     window.location.href = res.url;
   } catch (e) { showToast(e.message, 'error'); }
 }
@@ -167,6 +195,8 @@ function authLogout() {
   storeSet('bc_token', null);
   storeSet('bc_active_org', null);
   toggleUserMenu(false);
+  BC.events = []; BC.loadedDesignId = null; BC.designDirty = false;
+  document.querySelector('#tab-reception').classList.remove('has-event');
   $('reception-event-workspace').style.display = 'none';
   $('reception-empty').style.display = '';
   showAuthOverlay();
@@ -226,12 +256,18 @@ document.addEventListener('click', e => {
 
 async function bcActivateOrg(orgId) {
   const switching = BC.activeOrgId !== orgId;
+  if (switching) {
+    if (!await okToDropDesign()) return;
+    closeEvent({ forget: false }); // before the switch, while the old organisation is still active
+    BC.events = [];
+    BC.loadedDesignId = null;
+    markDesignSaved();
+  }
   BC.activeOrgId = orgId;
   storeSet('bc_active_org', orgId);
   updateUserMenu();
   toggleUserMenu(false);
   document.body.classList.toggle('is-admin', isAdmin());
-  if (switching) closeEvent();
   BC.designCache = {};
   try {
     const org = await bcFetch(orgPath(''));
@@ -352,7 +388,7 @@ async function sendInvite() {
   const resultEl = $('invite-result');
   try {
     const res = await bcFetch(orgPath('/invites'), { method: 'POST', body: { email: email || null, role } });
-    resultEl.innerHTML = `${email ? `Invite sent to ${esc(email)}. ` : ''}Link: <a href="${esc(res.link)}">${esc(res.link)}</a>
+    resultEl.innerHTML = `${email ? (res.emailed ? `Invite sent to ${esc(email)}. ` : `Couldn’t email ${esc(email)}, so send them this link yourself. `) : ''}Link: <a href="${esc(res.link)}">${esc(res.link)}</a>
       <button class="btn btn-sm" onclick="navigator.clipboard.writeText(${esc(JSON.stringify(res.link))}); showToast('Link copied')">Copy</button>`;
   } catch (e) {
     resultEl.textContent = '❌ ' + e.message;
@@ -401,6 +437,7 @@ async function loadEvents() {
     list.innerHTML = `<div class="list-empty error">${esc(e.message)}</div>`;
     return;
   }
+  if (BC.event) BC.event = BC.events.find(e => e.event_id === BC.event.event_id) || BC.event;
   renderEventsList();
   if (!BC.event) {
     const saved = storeGet(eventKeyStore());
@@ -465,6 +502,7 @@ async function selectEvent(eventId) {
   const ev = BC.events.find(e => e.event_id === eventId);
   if (!ev) return;
   const changed = BC.event?.event_id !== eventId;
+  if (changed && !await okToDropDesign()) return;
   BC.event = ev;
   storeSet(eventKeyStore(), eventId);
   document.querySelector('#tab-reception').classList.add('has-event');
@@ -477,6 +515,7 @@ async function selectEvent(eventId) {
   if (changed) {
     BC.attendees = [];
     BC.selected.clear();
+    liveChanges.clear();
     $('desk-search').value = '';
     $('att-search').value = '';
     connectWS();
@@ -486,11 +525,11 @@ async function selectEvent(eventId) {
   switchSubtab(changed ? (savedTab && $('subnav-btn-' + savedTab) && (savedTab !== 'settings' || isAdmin()) ? savedTab : 'desk') : BC.tab);
 }
 
-function closeEvent() {
+function closeEvent({ forget = true } = {}) {
   disconnectWS();
   BC.event = null;
   BC.attendees = [];
-  storeSet(eventKeyStore(), null);
+  if (forget) storeSet(eventKeyStore(), null);
   document.querySelector('#tab-reception').classList.remove('has-event');
   $('reception-event-workspace').style.display = 'none';
   $('reception-empty').style.display = '';
@@ -519,22 +558,39 @@ function switchSubtab(name) {
   if (name === 'design') { requestAnimationFrame(() => { updatePage(); redraw(); renderLayers(); renderProps(); updateRecordNav(); }); renderDesignStatus(); }
   if (name === 'layout') requestAnimationFrame(updateLayoutPreview);
   if (name === 'preview') renderPreview();
-  if (name === 'print') { refreshPrintTab(); $('ps-design').textContent = designLabel(); }
+  if (name === 'print') refreshPrintTab();
   if (name === 'settings') renderSettings();
 }
 
 // ─── Attendees: data & realtime ──────────────────────────────────────────────
 
+let loadSeq = 0, loadShown = 0, loadsRunning = 0;
+const liveChanges = new Map(); // id → attendee (null when deleted), received while a list was loading
+
 async function loadAttendees() {
   if (!BC.event) return;
-  const eventId = BC.event.event_id;
+  const eventId = BC.event.event_id, seq = ++loadSeq;
+  loadsRunning++;
   try {
     const list = await bcFetch(orgPath(`/events/${encodeURIComponent(eventId)}/attendees`));
-    if (BC.event?.event_id !== eventId) return;
-    BC.attendees = list;
+    if (BC.event?.event_id !== eventId || seq < loadShown) return;
+    loadShown = seq;
+    // The list may be older than check-ins that arrived while it was on its way
+    BC.attendees = list.filter(a => !liveChanges.has(a.id));
+    liveChanges.forEach(a => { if (a) BC.attendees.push(a); });
+    if (liveChanges.size) BC.attendees.sort((a, b) => a.id - b.id);
   } catch (e) {
     showToast('Could not load attendees: ' + e.message, 'error');
+  } finally {
+    if (!--loadsRunning) liveChanges.clear();
   }
+  onAttendeesChanged();
+}
+
+function removeAttendee(id) {
+  if (loadsRunning) liveChanges.set(id, null);
+  BC.attendees = BC.attendees.filter(a => a.id !== id);
+  BC.selected.delete(id);
   onAttendeesChanged();
 }
 
@@ -554,6 +610,7 @@ function onAttendeesChanged() {
 }
 
 function upsertAttendee(a) {
+  if (loadsRunning) liveChanges.set(a.id, a);
   const i = BC.attendees.findIndex(x => x.id === a.id);
   if (i === -1) BC.attendees.push(a); else BC.attendees[i] = a;
   onAttendeesChanged();
@@ -596,9 +653,11 @@ function connectWS() {
     wasOpen = true;
     if (ws._reconnect) loadAttendees(); // catch up on anything missed while offline
   };
-  ws.onmessage = e => handleWSMessage(JSON.parse(e.data));
-  ws.onclose = () => {
+  ws.onmessage = e => { if (BC.ws === ws) handleWSMessage(JSON.parse(e.data)); };
+  ws.onclose = e => {
+    if (BC.ws !== ws) return;
     $('online-count').style.display = 'none';
+    if (e.code === 4003) return onAccessLost();
     if (BC.ws === ws && BC.event?.event_id === eventId) {
       setTimeout(() => {
         if (BC.ws === ws && BC.event?.event_id === eventId) { connectWS(); BC.ws._reconnect = true; }
@@ -607,6 +666,21 @@ function connectWS() {
   };
   BC.ws = ws;
   BC.wsPing = setInterval(() => { if (ws.readyState === 1) ws.send('ping'); }, 25000);
+}
+
+// The server refused live updates: the session expired, or this person was removed
+async function onAccessLost() {
+  disconnectWS();
+  try {
+    await loadMe();
+  } catch (e) {
+    if (e.status === 401) { authLogout(); showToast('Your session has expired — please sign in again', 'error'); return; }
+  }
+  if (BC.orgs.some(o => o.id === BC.activeOrgId)) { setTimeout(() => { if (!BC.ws) connectWS(); }, 10000); return; }
+  showToast('You no longer have access to that organisation', 'error');
+  BC.designDirty = false;
+  if (BC.orgs.length) bcActivateOrg(BC.orgs[0].id);
+  else { closeEvent(); BC.activeOrgId = null; BC.events = []; renderEventsList(); updateUserMenu(); showCreateOrgModal(true); }
 }
 
 function disconnectWS() {
@@ -634,11 +708,10 @@ function handleWSMessage(msg) {
       break;
     }
     case 'attendee_deleted':
-      BC.attendees = BC.attendees.filter(a => a.id !== msg.id);
-      BC.selected.delete(msg.id);
-      onAttendeesChanged();
+      removeAttendee(msg.id);
       break;
     case 'reload':
+      liveChanges.clear(); // the reload already includes them, or has replaced them
       loadAttendees();
       break;
     case 'event':
@@ -647,6 +720,12 @@ function handleWSMessage(msg) {
       renderEventsList();
       renderHeaderContext();
       if (BC.loadedDesignId !== BC.event.design_id && BC.event.design_id && !BC.designDirty) loadEventDesign();
+      break;
+    case 'design':
+      onDesignChangedElsewhere(msg.id);
+      break;
+    case 'design_deleted':
+      forgetDesign(msg.id);
       break;
     case 'event_deleted':
       showToast('This event was deleted', 'error');
@@ -670,11 +749,17 @@ function saveStationPrefs() {
   deskRender();
 }
 
+// "jose" finds José, "lukasz" finds Łukasz
+function fold(s) {
+  return String(s).normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+    .replace(/[łøđðıßæœþ]/g, c => ({ ł: 'l', ø: 'o', đ: 'd', ð: 'd', ı: 'i', ß: 'ss', æ: 'ae', œ: 'oe', þ: 'th' }[c]));
+}
+
 const searchCache = new WeakMap();
 function searchText(a) {
   let s = searchCache.get(a);
   if (s === undefined) {
-    s = [...Object.values(a.data), a.external_id].join(' ').toLowerCase();
+    s = fold([...Object.values(a.data), a.external_id].join(' '));
     searchCache.set(a, s);
   }
   return s;
@@ -712,7 +797,7 @@ function deskOnInput() {
 function deskRender() {
   const wrap = $('desk-results');
   if (!BC.event) return;
-  const q = $('desk-search').value.trim().toLowerCase();
+  const q = fold($('desk-search').value.trim());
   const tokens = q.split(/\s+/).filter(Boolean);
 
   if (!BC.attendees.length) {
@@ -837,13 +922,25 @@ function deskKey(e) {
     e.preventDefault();
     const q = $('desk-search').value;
     const exact = exactMatch(q);
-    if (exact) return deskPrimary(exact.id);
+    if (exact) return deskScanned(exact);
     if (!q.trim()) return;
     const sel = BC.deskResults[BC.deskIndex];
-    if (sel) deskPrimary(sel.id); else openWalkIn(true);
+    if (sel) deskPrimary(sel.id);
+    else if (/^\d{6,}$/.test(q.trim())) showToast('No one on the list has that ticket' + (BC.event.source === 'eventbrite' ? '. Try Sync to fetch new bookings' : ''), 'error');
+    else openWalkIn(true);
   } else if (e.key === 'Escape') {
     deskClear();
   }
+}
+
+// A ticket that has already been used gets a question, not another badge
+async function deskScanned(a) {
+  if (a.checked_in) {
+    const by = BC.members[a.checked_in_by];
+    if (!await askConfirm('Already checked in', `${recordName(a.data) || 'This guest'} was checked in at ${formatTime(a.checked_in_at)}${by ? ` by ${by}` : ''}.\n\nPrint another badge?`, 'Print again')) return deskClear();
+    deskClear();
+  }
+  deskPrimary(a.id);
 }
 
 function deskClear() {
@@ -861,7 +958,14 @@ async function setStatus(ids, body) {
   }
 }
 
+const checkingIn = new Set();
 async function checkIn(id, print = station.autoprint) {
+  if (checkingIn.has(id)) return; // Enter pressed twice, or a scanner that sends it twice
+  checkingIn.add(id);
+  try { await doCheckIn(id, print); } finally { checkingIn.delete(id); }
+}
+
+async function doCheckIn(id, print) {
   const a = BC.attendees.find(x => x.id === id);
   if (!a) return;
   const name = recordName(a.data) || 'Attendee';
@@ -905,7 +1009,7 @@ async function deskTestPrint() {
 // ─── Attendee table ──────────────────────────────────────────────────────────
 
 function attFiltered() {
-  const tokens = $('att-search').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const tokens = fold($('att-search').value.trim()).split(/\s+/).filter(Boolean);
   const filter = $('att-filter').value;
   const test = {
     all: () => true,
@@ -991,9 +1095,7 @@ async function deleteAttendee(id) {
   if (!a || !await askConfirm('Delete attendee', `Delete ${recordName(a.data) || 'this attendee'}? This can't be undone.`, 'Delete', true)) return;
   try {
     await bcFetch(orgPath(`/attendees/${id}`), { method: 'DELETE' });
-    BC.attendees = BC.attendees.filter(x => x.id !== id);
-    BC.selected.delete(id);
-    onAttendeesChanged();
+    removeAttendee(id);
   } catch (e) { showAlert('Error', e.message); }
 }
 
@@ -1039,7 +1141,7 @@ function openAttendeeModal(id, source = 'manual', prefill = {}) {
     </div></details>`;
   }
   if (a) {
-    html += `<div class="hint">${esc(SOURCE_LABELS[a.source] || a.source)}${a.checked_in ? ` · checked in ${esc(formatTime(a.checked_in_at))}` : ''}${a.source === 'eventbrite' ? ' · changes may be overwritten by the next Eventbrite sync' : ''}</div>`;
+    html += `<div class="hint">${esc(SOURCE_LABELS[a.source] || a.source)}${a.checked_in ? ` · checked in ${esc(formatTime(a.checked_in_at))}` : ''}${a.source === 'eventbrite' ? ' · your changes are kept when you sync' : ''}</div>`;
   }
   html += '<button type="submit" hidden></button>';
   $('att-form').innerHTML = html;
@@ -1136,6 +1238,14 @@ function parseCSV(text) {
   return rows.filter(r => r.some(c => c.trim() !== ''));
 }
 
+// Excel's plain "CSV" format isn't UTF-8, which would turn José into Jos\uFFFD on a badge
+function decodeText(buffer) {
+  const b = new Uint8Array(buffer);
+  if (b[0] === 0xFF && b[1] === 0xFE) return new TextDecoder('utf-16le').decode(b);
+  if (b[0] === 0xFE && b[1] === 0xFF) return new TextDecoder('utf-16be').decode(b);
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(b); } catch { return new TextDecoder('windows-1252').decode(b); }
+}
+
 function headerKey(h) {
   return h.replace(/[﻿​-‍­⁠]/g, '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 50);
 }
@@ -1148,7 +1258,7 @@ function attImportCSV(e) {
   if (!file || !BC.event) return;
   const reader = new FileReader();
   reader.onload = ev => {
-    const rows = parseCSV(ev.target.result);
+    const rows = parseCSV(decodeText(ev.target.result));
     if (rows.length < 2) return showAlert('Nothing to import', 'The file needs a header row and at least one attendee.');
     const rawHeaders = rows[0];
     const keys = [];
@@ -1172,7 +1282,7 @@ function attImportCSV(e) {
     $('csv-replace-existing').checked = false;
     $('csv-overlay').classList.add('open');
   };
-  reader.readAsText(file);
+  reader.readAsArrayBuffer(file);
 }
 
 function closeCSVPreview() { $('csv-overlay').classList.remove('open'); csvPending = null; }
@@ -1205,8 +1315,8 @@ async function confirmCSVImport() {
 function designIdFor(a) {
   const rules = BC.event?.design_rules;
   if (rules?.field && a) {
-    const id = rules.rules?.[a.data[rules.field]];
-    if (id) return id;
+    const value = a.data[rules.field];
+    if (rules.rules && Object.hasOwn(rules.rules, value)) return rules.rules[value];
   }
   return BC.event?.design_id || null;
 }
@@ -1231,25 +1341,44 @@ function printForAttendees(ids) {
   return printRecords(list.map(a => ({ attendee: a, record: a.data })));
 }
 
+// Splits people by the badge design they get, keeping their order within each design
+async function groupByDesign(items) {
+  const groups = new Map();
+  for (const it of items) {
+    const id = designIdFor(it.attendee);
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(it);
+  }
+  const out = [];
+  for (const [id, list] of groups) {
+    out.push({ design: await getDesign(id), name: BC.designs.find(d => d.id === id)?.name || (id ? `Design ${id}` : designLabel()), records: list.map(it => it.record) });
+  }
+  return out;
+}
+
+// Who the preview and PDF export cover (positions `from` to `to` in the guest list)
+async function badgeGroups({ from = 0, to = Infinity, preview = false } = {}) {
+  const items = BC.attendees.filter(a => !a.cancelled).slice(from, to + 1).map(a => ({ attendee: a, record: a.data }));
+  // While a design this event doesn't use as its main badge is open, preview that one
+  const openOther = preview && BC.loadedDesignId && BC.loadedDesignId !== BC.event?.design_id;
+  if (preview && (openOther || !items.length)) {
+    return [{ design: normalizeDesign(JSON.parse(currentDesignJSON())), name: designLabel(), records: items.length ? items.map(it => it.record) : [null] }];
+  }
+  return groupByDesign(items);
+}
+
 // items: [{ attendee (or null for test prints), record }]
 async function printRecords(items, { mark = true } = {}) {
   if (!items.length) return;
   let pages;
   try {
-    const groups = new Map();
-    for (const it of items) {
-      const id = designIdFor(it.attendee);
-      if (!groups.has(id)) groups.set(id, []);
-      groups.get(id).push(it);
-    }
     pages = [];
-    for (const [id, group] of groups) {
-      const design = await getDesign(id);
+    for (const { design, records } of await groupByDesign(items)) {
       if (!design) {
         showConfirm('No badge design yet', 'Create a badge design for this event before printing.', () => switchSubtab('design'), 'Open the designer');
         return false;
       }
-      pages.push(...await layoutPrintPages(design, group.map(g => g.record), station.mode));
+      pages.push(...await layoutPrintPages(design, records, station.mode));
     }
   } catch (e) {
     console.error(e);
@@ -1272,11 +1401,15 @@ function canvasToUrl(c) {
 
 // Returns [{ w, h, items: [{ src, x, y, w, h }], urls }] in millimetres
 async function layoutPrintPages(design, records, mode) {
-  await prepareBadgeRender(design, records);
+  await prepareBadgeRender(design);
   const sides = design.duplex ? ['front', 'back'] : ['front'];
-  const images = [];
+  const images = [], bySide = { front: [], back: [] };
   for (const r of records) {
-    for (const side of sides) images.push(await canvasToUrl(renderBadgeCanvas(design, r, side)));
+    for (const side of sides) {
+      const src = await canvasToUrl(renderBadgeCanvas(design, r, side));
+      images.push(src);
+      bySide[side].push(src);
+    }
     await new Promise(res => setTimeout(res, 0)); // keep the UI responsive on big batches
   }
   const W = design.badgeW, H = design.badgeH;
@@ -1285,17 +1418,12 @@ async function layoutPrintPages(design, records, mode) {
     // print the back as the following page for duplex printers.
     return images.map(src => ({ w: W, h: H, items: [{ src, x: 0, y: 0, w: W, h: H }], urls: [src] }));
   }
-  // Sheet: fill the design's page grid; double-sided badges sit front/back side by side for folding
-  const perPage = Math.max(1, design.cols * design.rows);
+  // Sheet: fill the design's page grid
   const pages = [];
-  images.forEach((src, i) => {
-    const slot = i % perPage;
-    if (slot === 0) pages.push({ w: design.pageW, h: design.pageH, items: [], urls: [] });
-    const p = pages[pages.length - 1];
-    const col = slot % design.cols, row = Math.floor(slot / design.cols);
-    p.items.push({ src, x: design.marginLeft + col * (W + design.gap), y: design.marginTop + row * (H + design.gap), w: W, h: H });
-    p.urls.push(src);
-  });
+  for (let p = 0; p < sheetCount(design, records.length); p++) {
+    const items = sheetSlots(design, p, records.length).map(({ slot, recordIdx, side }) => ({ src: bySide[side][recordIdx], ...slotPosition(design, slot), w: W, h: H }));
+    pages.push({ w: design.pageW, h: design.pageH, items, urls: items.map(it => it.src) });
+  }
   return pages;
 }
 
@@ -1352,7 +1480,8 @@ function renderDesignStatus() {
   const ev = BC.event;
   let note = '';
   if (ev) {
-    if (!ev.design_id) note = 'This event has no badge design yet. <b>Save</b> to create one and use it for this event.';
+    if (!ev.design_id && BC.loadedDesignId) note = 'This event has no badge design yet. <b>Save</b> to use this one for it.';
+    else if (!ev.design_id) note = 'This event has no badge design yet. <b>Save</b> to create one and use it for this event.';
     else if (ev.design_id === BC.loadedDesignId) note = 'This is the badge design for this event.';
     else {
       const linked = BC.designs.find(d => d.id === ev.design_id);
@@ -1362,14 +1491,55 @@ function renderDesignStatus() {
   $('design-link-note').innerHTML = note;
 }
 
+// The designer reports every redraw, not just edits, so compare with what was last saved
+const DESIGN_KEYS = ['badgeW', 'badgeH', 'badgeBg', 'sizeMode', 'duplex', 'duplexLayout', 'pageW', 'pageH', 'cols', 'rows',
+  'marginTop', 'marginRight', 'marginBottom', 'marginLeft', 'gap'];
+function designFingerprint() {
+  state.designs[state.currentSide] = [...state.elements];
+  return JSON.stringify([state.designs.front, state.designs.back, ...DESIGN_KEYS.map(k => state[k])]);
+}
+function markDesignSaved() {
+  BC.savedDesign = designFingerprint();
+  BC.designDirty = false;
+  renderDesignStatus();
+}
 window.onDesignChanged = () => {
   if (BC.suppressDirty) return;
-  if (!BC.designDirty) { BC.designDirty = true; renderDesignStatus(); }
+  const now = designFingerprint();
+  BC.savedDesign ??= now; // whatever is in the designer at start-up
+  const dirty = now !== BC.savedDesign;
+  if (dirty !== BC.designDirty) { BC.designDirty = dirty; renderDesignStatus(); }
 };
+window.addEventListener('beforeunload', e => { if (BC.designDirty && BC.user) e.preventDefault(); });
+
+async function okToDropDesign() {
+  return !BC.designDirty || await askConfirm('Unsaved badge design', 'Your changes to the badge design haven’t been saved. Leave without saving them?', 'Discard changes', true);
+}
 
 async function loadEventDesign() {
-  if (BC.event?.design_id) await loadCloudDesign(BC.event.design_id, { quiet: true });
-  else renderDesignStatus();
+  if (BC.event?.design_id) return loadCloudDesign(BC.event.design_id, { quiet: true });
+  // No design yet: what's on the canvas is a starting point for a new one. Let go of the
+  // saved design it came from, or Save would change another event's badge.
+  BC.loadedDesignId = null;
+  markDesignSaved();
+}
+
+// Someone saved a design on another desk (or we did, here)
+async function onDesignChangedElsewhere(id) {
+  if (id !== BC.loadedDesignId) { delete BC.designCache[id]; fetchCloudDesigns(); return; }
+  try {
+    const d = await bcFetch(orgPath(`/designs/${id}`));
+    if (id !== BC.loadedDesignId || d.design_json === BC.savedJSON) return;
+    if (BC.designDirty) showToast('This design was just changed on another desk. Saving yours will replace it', 'error');
+    else await loadCloudDesign(id, { quiet: true });
+  } catch (e) { console.error(e); }
+}
+
+function forgetDesign(id) {
+  delete BC.designCache[id];
+  if (BC.loadedDesignId === id) BC.loadedDesignId = null;
+  fetchCloudDesigns();
+  loadEvents().then(() => { renderDesignStatus(); if (BC.tab === 'settings') renderSettings(); });
 }
 
 async function loadCloudDesign(id, { quiet = false } = {}) {
@@ -1382,23 +1552,20 @@ async function loadCloudDesign(id, { quiet = false } = {}) {
     const design = await bcFetch(orgPath(`/designs/${id}`));
     const d = JSON.parse(design.design_json);
     BC.suppressDirty = true;
-    state.designs = d.designs && (d.designs.front || d.designs.back) ? d.designs : { front: d.elements || [], back: [] };
-    const keys = ['badgeW', 'badgeH', 'badgeBg', 'sizeMode', 'duplex', 'duplexLayout', 'pageW', 'pageH', 'cols', 'rows',
-      'marginTop', 'marginRight', 'marginBottom', 'marginLeft', 'gap', 'snap'];
-    keys.forEach(k => { if (d[k] !== undefined) state[k] = d[k]; });
+    state.designs = cleanSides(d);
+    [...DESIGN_KEYS, 'snap'].forEach(k => { if (d[k] !== undefined) state[k] = d[k]; });
     state.duplex = !!state.duplex;
     state.currentSide = 'front';
     state.selectedId = null;
     state.elements = [...(state.designs.front || [])];
     updateUIFromState(); updateDuplexUI();
-    $('side-btn-front').classList.add('active'); $('side-btn-back').classList.remove('active');
     BC.loadedDesignId = id;
+    BC.savedJSON = design.design_json;
     BC.designCache[id] = normalizeDesign(d);
     requestAnimationFrame(() => {
       updatePage(); renderLayers(); renderProps(); redraw();
       BC.suppressDirty = false;
-      BC.designDirty = false;
-      renderDesignStatus();
+      markDesignSaved();
     });
   } catch (e) {
     BC.suppressDirty = false;
@@ -1410,14 +1577,19 @@ async function loadCloudDesign(id, { quiet = false } = {}) {
 
 async function saveCloudDesign() {
   if (!BC.loadedDesignId) return saveCloudDesignAs();
+  const previous = BC.savedJSON;
   try {
-    const json = currentDesignJSON();
+    const json = currentDesignJSON(), fingerprint = designFingerprint();
+    BC.savedJSON = json; // before sending: the "design changed" message can beat the reply
     await bcFetch(orgPath(`/designs/${BC.loadedDesignId}`), { method: 'PATCH', body: { design_json: json } });
     BC.designCache[BC.loadedDesignId] = normalizeDesign(JSON.parse(json));
-    BC.designDirty = false;
+    BC.savedDesign = fingerprint;
+    window.onDesignChanged();
+    if (BC.event && !BC.event.design_id && isAdmin()) await linkDesign(BC.loadedDesignId, true);
     renderDesignStatus();
     showToast('Design saved', 'success');
   } catch (e) {
+    BC.savedJSON = previous;
     showAlert('Could not save design', e.message);
   }
 }
@@ -1433,11 +1605,13 @@ async function saveCloudDesignAs() {
     return saveCloudDesign();
   }
   try {
-    const json = currentDesignJSON();
+    const json = currentDesignJSON(), fingerprint = designFingerprint();
     const res = await bcFetch(orgPath('/designs'), { method: 'POST', body: { name, design_json: json } });
     BC.loadedDesignId = res.id;
     BC.designCache[res.id] = normalizeDesign(JSON.parse(json));
-    BC.designDirty = false;
+    BC.savedJSON = json;
+    BC.savedDesign = fingerprint;
+    window.onDesignChanged();
     await fetchCloudDesigns();
     if (BC.event && !BC.event.design_id && isAdmin()) {
       await linkDesign(res.id, true);
@@ -1454,20 +1628,11 @@ async function saveCloudDesignAs() {
 async function deleteCloudDesign() {
   const id = BC.loadedDesignId;
   if (!id) return showAlert('Nothing to delete', 'This design hasn’t been saved yet.');
-  const usedBy = BC.events.filter(e => e.design_id === id).map(e => e.name);
+  const usedBy = BC.events.filter(e => e.design_id === id || Object.values(e.design_rules?.rules || {}).includes(id)).map(e => e.name);
   if (!await askConfirm('Delete design', `Delete "${designLabel()}"?${usedBy.length ? `\n\nIt is used by: ${usedBy.join(', ')}.` : ''}`, 'Delete', true)) return;
   try {
-    // Unlink from events first so they don't point at a missing design
-    for (const ev of BC.events.filter(e => e.design_id === id)) {
-      await bcFetch(orgPath(`/events/${encodeURIComponent(ev.event_id)}`), { method: 'PATCH', body: { design_id: null } });
-      ev.design_id = null;
-    }
-    await bcFetch(orgPath(`/designs/${id}`), { method: 'DELETE' });
-    delete BC.designCache[id];
-    BC.loadedDesignId = null;
-    BC.designDirty = true;
-    await fetchCloudDesigns();
-    renderDesignStatus();
+    await bcFetch(orgPath(`/designs/${id}`), { method: 'DELETE' }); // also unlinks it from events
+    forgetDesign(id);
     showToast('Design deleted');
   } catch (e) {
     showAlert('Could not delete design', e.message);
@@ -1578,9 +1743,7 @@ function renderSettings() {
 
   renderFieldsEditor();
   renderRuleRows();
-  if (regUrl && window.QRCode) {
-    new QRCode($('reg-qr'), { text: regUrl, width: 112, height: 112, correctLevel: QRCode.CorrectLevel.M });
-  }
+  if (regUrl) $('reg-qr').appendChild(qrCanvas(regUrl, 448));
 }
 
 async function patchEvent(body, okMessage) {
@@ -1613,8 +1776,9 @@ function renderRuleRows() {
   (BC.event.fields.find(f => f.key === field)?.options || []).forEach(o => values.add(o));
   BC.attendees.forEach(a => { if (a.data[field]) values.add(a.data[field]); });
   const current = BC.event.design_rules?.field === field ? BC.event.design_rules.rules : {};
+  Object.keys(current).forEach(v => values.add(v)); // keep rules for values nobody has at the moment
   if (!values.size) { wrap.innerHTML = '<p class="hint">No attendees have a value for this field yet.</p>'; return; }
-  wrap.innerHTML = `<div class="rule-table">${[...values].sort().slice(0, 40).map(v => `
+  wrap.innerHTML = `<div class="rule-table">${[...values].sort((a, b) => (b in current) - (a in current) || a.localeCompare(b)).slice(0, 200).map(v => `
     <div class="rule-row"><span>${esc(v)}</span>
       <select class="select-sm" data-value="${esc(v)}">
         <option value="">Main design</option>
@@ -1686,9 +1850,7 @@ async function resetRegLink() {
 }
 
 function downloadRegQR() {
-  const holder = document.createElement('div');
-  new QRCode(holder, { text: BC.event.registration_url, width: 1024, height: 1024, correctLevel: QRCode.CorrectLevel.M });
-  const c = holder.querySelector('canvas');
+  const c = qrCanvas(BC.event.registration_url, 1200, 88); // with the white border scanners need
   const a = document.createElement('a');
   a.href = c.toDataURL('image/png');
   a.download = `registration-qr-${headerKey(BC.event.name) || 'event'}.png`;
@@ -1865,14 +2027,15 @@ async function syncEventbrite() {
 
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
+    // This one opens on top of the others, so it closes first
+    if ($('generic-modal-overlay').style.display === 'flex') return closeGenericModal();
     for (const id of ['attendee-overlay', 'csv-overlay', 'eb-modal-overlay', 'create-event-overlay', 'org-settings-modal']) {
       const el = $(id);
       if (el?.classList.contains('open')) {
-        if (id === 'attendee-overlay') closeAttendeeModal(); else el.classList.remove('open');
+        if (id === 'attendee-overlay') closeAttendeeModal(); else if (id === 'csv-overlay') closeCSVPreview(); else el.classList.remove('open');
         return;
       }
     }
-    if ($('generic-modal-overlay').style.display === 'flex') closeGenericModal();
   }
   // "/" jumps to the check-in search from anywhere on the desk
   if (e.key === '/' && BC.tab === 'desk' && BC.event && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) {

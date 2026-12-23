@@ -61,14 +61,29 @@ function render() {
     </div>
     <form id="reg-form" novalidate>
       ${inputs}
-      <div class="hp" aria-hidden="true"><label>Website <input name="website" tabindex="-1" autocomplete="off"></label></div>
+      <div class="hp" aria-hidden="true"><label>Leave this empty <input id="hp" tabindex="-1" autocomplete="off"></label></div>
       <div class="error" id="err"></div>
       <button type="submit" id="submit">${kiosk ? 'Sign in' : 'Register'}</button>
     </form>
     <div class="done" id="done"></div>
     ${kiosk ? '' : '<div class="foot">Powered by BadgeCraft</div>'}`;
   document.getElementById('reg-form').addEventListener('submit', submit);
+  clearTimeout(idleTimer);
   if (kiosk) setTimeout(() => card.querySelector('input, select')?.focus(), 50);
+}
+
+// Someone walked away half way: don't leave their details on the screen for the next guest
+let idleTimer = null;
+if (kiosk) {
+  for (const type of ['input', 'pointerdown', 'keydown']) {
+    card.addEventListener(type, () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        const form = document.getElementById('reg-form');
+        if (form && form.style.display !== 'none' && !document.getElementById('submit').disabled) render();
+      }, 90000);
+    });
+  }
 }
 
 async function submit(e) {
@@ -78,14 +93,14 @@ async function submit(e) {
   err.style.display = 'none';
   if (!form.reportValidity()) return;
   const data = {};
-  event.fields.forEach(f => { data[f.key] = form.elements[f.key].value.trim(); });
+  event.fields.forEach(f => { data[f.key] = document.getElementById('f-' + f.key).value.trim(); });
   const btn = document.getElementById('submit');
   btn.disabled = true;
   try {
     const res = await fetch(`/api/public/events/${encodeURIComponent(code)}/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ data, kiosk, website: form.elements.website.value }),
+      body: JSON.stringify({ data, kiosk, website: document.getElementById('hp').value }),
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.detail || 'Something went wrong — please try again');

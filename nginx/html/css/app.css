@@ -455,6 +455,7 @@ tr:hover td { background: var(--surface2); }
   padding: 20px;
 }
 #auth-overlay.hidden { display: none; }
+.google-only[hidden] { display: none !important; }
 .auth-card {
   background: var(--surface); border: 1px solid var(--border2);
   border-radius: var(--r-lg); box-shadow: var(--shadow-lg);
